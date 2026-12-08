@@ -16,6 +16,7 @@ import {
     flushAndResolve,
     killTree,
     normalizeTimeoutMs,
+    OUTPUT,
     renderCommandLine,
     renderReport,
     resolveFileInput,
@@ -92,6 +93,33 @@ test("renderReport escapes stream errors and exposes structured metadata", () =>
     assert.match(r.content, /stream_errors=stdout_file: boom\\nsecond line/);
     assert.equal(r.metadata.error, "invalid-argv");
     assert.match(r.metadata.stream_errors, /second line/);
+});
+
+test("the output contract declares every field the tool can report", async () => {
+    const { tool, context } = harness();
+    assert.equal(tool.output, OUTPUT);
+    assert.equal(OUTPUT.additionalProperties, false);
+    assert.match(tool.description, /Output contract: every call returns the same shape/);
+
+    const success = await tool.execute({ argv: nodeScript("process.stdout.write('ok')") }, context);
+    assert.deepEqual(success.output, success.metadata);
+    for (const key of Object.keys(success.metadata)) {
+        assert.ok(key in OUTPUT.properties, `undeclared output field: ${key}`);
+    }
+
+    const failure = await tool.execute({ argv: [] }, context);
+    assert.deepEqual(failure.output, failure.metadata);
+    for (const key of Object.keys(failure.metadata)) {
+        assert.ok(key in OUTPUT.properties, `undeclared output field: ${key}`);
+    }
+
+    const withStreamError = renderReport({ command: "x" }, {
+        stdout: "",
+        stderr: "",
+        streamErrors: ["stdout_file: boom"],
+    });
+    assert.equal(withStreamError.output.stream_errors, "stdout_file: boom");
+    assert.ok("stream_errors" in OUTPUT.properties);
 });
 
 test("decodeInline caps at INLINE_LIMIT", () => {

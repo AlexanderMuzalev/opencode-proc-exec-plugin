@@ -40,6 +40,19 @@ const DESCRIPTION = [
     "in the files named by stdout_file/stderr_file. Launches assert the 'shell'",
     "permission (and 'external_directory' for paths outside the session",
     "directory); the permission resource is the command line as you wrote it.",
+    "",
+    "Output contract: every call returns the same shape. `content` has one",
+    "`key=value` line per field (CR/LF in values escaped as \\r/\\n), then a",
+    "`--- stdout ---` and a `--- stderr ---` section; an empty stream reads",
+    "`(empty)`. Fields: `error`, `hint`, `command`, `resolved`, `cwd`, `exit`",
+    "(number or signal name), `killed` (`none`/`timeout`/`session-stop`),",
+    "`duration_ms`, `stdout_bytes`, `stderr_bytes`, `inline_truncated`",
+    "(`yes`/`no`), `stdin`, `stdout_file`, `stderr_file`, `path`, `code`,",
+    "`message`, `stream_errors`. Only fields relevant to the call appear;",
+    "pre-spawn failures have empty streams. The same fields are returned as",
+    "structured `metadata` and `output`, so callers need not parse the text.",
+    "Inline output is truncated at 32 KiB per stream; `*_file` copies are",
+    "byte-exact.",
 ].join("\n");
 
 const INPUT = {
@@ -91,6 +104,42 @@ const INPUT = {
     additionalProperties: false,
 };
 
+// Formal output contract. Tool.Result.output, metadata and the rendered
+// `content` all draw from this one field set; each call returns a subset.
+// Declared on the tool as `output` so callers see the shape up front.
+export const OUTPUT = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+        error: { type: "string", description: "Failure code for a pre-spawn or spawn failure" },
+        hint: { type: "string", description: "Actionable explanation for a failure" },
+        command: { type: "string", description: "The command line as written, unambiguously rendered" },
+        resolved: { type: "string", description: "How argv[0] was resolved" },
+        cwd: { type: "string", description: "Resolved working directory" },
+        exit: { type: ["number", "string"], description: "Exit code, or signal name when killed" },
+        killed: {
+            type: "string",
+            enum: ["none", "timeout", "session-stop"],
+            description: "Why the process ended",
+        },
+        duration_ms: { type: "number", description: "Wall-clock duration of the call" },
+        stdout_bytes: { type: "number", description: "Total stdout bytes produced" },
+        stderr_bytes: { type: "number", description: "Total stderr bytes produced" },
+        inline_truncated: {
+            type: "string",
+            enum: ["yes", "no"],
+            description: "Whether either inline stream hit the 32 KiB cap",
+        },
+        stdin: { type: "string", description: "Absolute path of the stdin file" },
+        stdout_file: { type: "string", description: "Absolute path of the stdout file" },
+        stderr_file: { type: "string", description: "Absolute path of the stderr file" },
+        path: { type: "string", description: "File path involved in a validation failure" },
+        code: { type: ["string", "number"], description: "OS or Node error code" },
+        message: { type: "string", description: "Error message" },
+        stream_errors: { type: "string", description: "Semicolon-joined file stream failures" },
+    },
+};
+
 // Field values are user/argv-derived. Without escaping, a value containing a
 // newline can forge extra `key=value` lines or even a `--- stdout ---` marker.
 export function escapeField(v) {
@@ -112,7 +161,7 @@ export function renderReport(fields, streams) {
     }
     lines.push("--- stdout ---", streams.stdout === "" ? "(empty)" : streams.stdout);
     lines.push("--- stderr ---", streams.stderr === "" ? "(empty)" : streams.stderr);
-    return { content: lines.join("\n"), metadata };
+    return { content: lines.join("\n"), metadata, output: metadata };
 }
 
 // Pre-spawn failures never ran a process; both streams are empty.
@@ -300,6 +349,7 @@ export function createTool(ctx, getShimMap, options = {}) {
         name: "proc_exec",
         description: DESCRIPTION,
         input: INPUT,
+        output: OUTPUT,
         options: { codemode: true },
         execute: async (input, context) => {
             const argv = Array.isArray(input?.argv) ? input.argv : null;
