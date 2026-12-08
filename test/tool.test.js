@@ -1,0 +1,791 @@
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough, Writable } from "node:stream";
+import {
+    EXIT_GRACE_MS,
+    INLINE_LIMIT,
+    MAX_TIMEOUT_MS,
+    createTool,
+    decodeInline,
+    escapeField,
+    flushAndResolve,
+    normalizeTimeoutMs,
+    renderCommandLine,
+    renderReport,
+    resolveFileInput,
+    resolveRealPath,
+    resolveSpawnExe,
+    sessionDir,
+} from "../tool.js";
+
+const roots = [];
+const tmp = () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "proc-exec-tool-"));
+    roots.push(d);
+    return d;
+};
+
+after(() => {
+    for (const d of roots) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function harness({ base = tmp(), map = null, permission = null, toolOptions = null } = {}) {
+    const asserts = [];
+    const shimMap = map ?? { bins: new Map(), shims: new Map() };
+    const ctx = {
+        options: {},
+        location: { directory: base },
+        session: { get: async () => ({ location: { directory: base } }) },
+        permission: {
+            assert: async (input) => {
+                asserts.push(input);
+                if (permission) await permission(input);
+            },
+        },
+    };
+    const tool = createTool(ctx, () => shimMap, toolOptions ?? {});
+    const context = {
+        sessionID: "ses_test",
+        agent: "build",
+        messageID: "msg_test",
+        id: "call_test",
+        signal: new AbortController().signal,
+    };
+    return { tool, ctx, context, asserts, base };
+}
+
+const nodeScript = (code) => [process.execPath, "-e", code];
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test("escapeField neutralises CR/LF so values cannot forge report lines", () => {
+    assert.equal(escapeField("a\nb"), "a\\nb");
+    assert.equal(escapeField("x\r\ny"), "x\\r\\ny");
+    const r = renderReport({ command: "a\nb", hint: "x\r\ny" }, {
+        stdout: "",
+        stderr: "",
+        streamErrors: [],
+    });
+    const lines = r.content.split("\n");
+    assert.equal(lines[0], "command=a\\nb");
+    assert.equal(lines[1], "hint=x\\r\\ny");
+    assert.equal(lines[2], "--- stdout ---");
+    assert.equal(lines[3], "(empty)");
+    assert.equal(lines[4], "--- stderr ---");
+    assert.equal(r.metadata.command, "a\nb");
+});
+
+test("renderReport escapes stream errors and exposes structured metadata", () => {
+    const r = renderReport({ error: "invalid-argv", hint: "bad" }, {
+        stdout: "",
+        stderr: "",
+        streamErrors: ["stdout_file: boom\nsecond line"],
+    });
+    assert.match(r.content, /stream_errors=stdout_file: boom\\nsecond line/);
+    assert.equal(r.metadata.error, "invalid-argv");
+    assert.match(r.metadata.stream_errors, /second line/);
+});
+
+test("decodeInline caps at INLINE_LIMIT", () => {
+    assert.equal(decodeInline(Buffer.from("hello")), "hello");
+    assert.equal(decodeInline(Buffer.alloc(INLINE_LIMIT + 10, 0x61)).length, INLINE_LIMIT);
+});
+
+test("resolveFileInput resolves relative paths against the base directory", () => {
+    const base = tmp();
+    assert.equal(resolveFileInput(base, "a/b.txt"), path.join(base, "a", "b.txt"));
+    assert.equal(resolveFileInput(base, path.join(base, "c.txt")), path.join(base, "c.txt"));
+});
+
+test("resolveSpawnExe anchors a relative executable at cwd, not the server cwd", () => {
+    const cwd = tmp();
+    assert.equal(resolveSpawnExe(cwd, "./bin/tool"), path.join(cwd, "bin", "tool"));
+    assert.equal(resolveSpawnExe(cwd, "../outside/tool.exe"), path.resolve(cwd, "..", "outside", "tool.exe"));
+    const absolute = path.join(tmp(), "tool.exe");
+    assert.equal(resolveSpawnExe(cwd, absolute), path.normalize(absolute));
+    assert.equal(path.isAbsolute(resolveSpawnExe(cwd, "./bin/tool")), true);
+});
+
+test("sessionDir falls back to the plugin location when the session lookup fails", async () => {
+    const base = tmp();
+    const ctx = {
+        location: { directory: base },
+        session: { get: async () => { throw new Error("lookup failed"); } },
+    };
+    assert.equal(await sessionDir(ctx, { sessionID: "ses_missing" }), base);
+
+    const other = tmp();
+    assert.equal(await sessionDir({
+        location: { directory: base },
+        session: { get: async () => ({ location: { directory: other } }) },
+    }, { sessionID: "ses_ok" }), other);
+});
+
+test("resolveRealPath resolves a symlink and tolerates a missing leaf", () => {
+    const base = tmp();
+    const outside = tmp();
+    const link = path.join(base, "link");
+    fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(resolveRealPath(link), fs.realpathSync.native(link));
+    // A path whose final component does not exist still resolves to an
+    // absolute path under the nearest existing ancestor.
+    assert.equal(
+        resolveRealPath(path.join(base, "new", "out.txt")),
+        path.join(resolveRealPath(base), "new", "out.txt"),
+    );
+});
+
+test("flushAndResolve settles on its grace timer when a stream never finishes", async () => {
+    const stuck = new Writable({ write(_c, _e, cb) { /* never call cb */ } });
+    stuck.write(Buffer.from("x"));
+    const start = Date.now();
+    await new Promise((resolve) => flushAndResolve([{ stream: stuck }], resolve, 50));
+    assert.ok(Date.now() - start < 2000);
+    stuck.destroy();
+});
+
+test("the tool input schema is strict and requires a non-empty string argv", () => {
+    const { tool } = harness();
+    assert.deepEqual(tool.input.required, ["argv"]);
+    assert.equal(tool.input.additionalProperties, false);
+    assert.equal(tool.input.properties.argv.minItems, 1);
+    assert.equal(tool.input.properties.argv.items.type, "string");
+    assert.equal(tool.input.properties.timeout_ms.minimum, 1);
+});
+
+test("timeout values stay within Node's supported timer range", () => {
+    assert.equal(normalizeTimeoutMs(0.5), 1);
+    assert.equal(normalizeTimeoutMs(MAX_TIMEOUT_MS + 1), MAX_TIMEOUT_MS);
+    assert.equal(normalizeTimeoutMs(Number.POSITIVE_INFINITY), 120_000);
+});
+
+test("renderCommandLine is unambiguous and newline-free", () => {
+    assert.equal(renderCommandLine(["git", "commit", "-m", "a b", "$x"]), 'git commit -m "a b" "$x"');
+    const withNewline = renderCommandLine(["a\nb"]);
+    assert.equal(withNewline.includes("\n"), false);
+    assert.equal(withNewline, '"a\\nb"');
+});
+
+// Regression for the double-counted `tick`: end(cb) also listens for 'finish',
+// so registering it alongside once('finish') resolved the tool early.
+test("flushAndResolve waits for every output stream to flush", async () => {
+    const a = new Writable({ write(_c, _e, cb) { setTimeout(cb, 10); } });
+    const b = new Writable({ write(_c, _e, cb) { setTimeout(cb, 120); } });
+    a.write(Buffer.from("a"));
+    b.write(Buffer.from("b"));
+    await new Promise((resolve) => flushAndResolve([{ stream: a }, { stream: b }], resolve, 2000));
+    assert.equal(a.writableFinished, true);
+    assert.equal(b.writableFinished, true);
+});
+
+test("flushAndResolve settles immediately when streams are already destroyed", async () => {
+    const w = new Writable({ write(_c, _e, cb) { cb(); } });
+    w.destroy();
+    let called = false;
+    await new Promise((resolve) => flushAndResolve([{ stream: w }], () => {
+        called = true;
+        resolve();
+    }, 1000));
+    assert.equal(called, true);
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end tool execution
+// ---------------------------------------------------------------------------
+
+test("runs a process and reports exit code, stdout and stderr", async () => {
+    const { tool, context } = harness();
+    const r = await tool.execute({ argv: nodeScript("process.stdout.write('hello\\n')") }, context);
+    assert.equal(r.metadata.exit, 0);
+    assert.equal(r.metadata.killed, "none");
+    assert.match(r.content, /exit=0/);
+    assert.match(r.content, /--- stdout ---\nhello/);
+    assert.match(r.content, /--- stderr ---\n\(empty\)/);
+});
+
+test("reports a non-zero exit and captures stderr", async () => {
+    const { tool, context } = harness();
+    const r = await tool.execute({ argv: nodeScript("process.stderr.write('oops'); process.exit(3)") }, context);
+    assert.equal(r.metadata.exit, 3);
+    assert.match(r.content, /--- stderr ---\noops/);
+});
+
+test("arguments pass through verbatim (no shell interpretation)", async () => {
+    const { tool, context } = harness();
+    const payload = 'quote" dollar$ tick` css$=\'x\' кириллица';
+    const r = await tool.execute({
+        argv: [...nodeScript("process.stdout.write(process.argv.slice(1).join('|'))"), payload],
+    }, context);
+    assert.equal(r.metadata.exit, 0);
+    assert.equal(r.content.includes(payload), true);
+});
+
+test("inline output truncates while stdout_file/stderr_file stay byte-exact", async () => {
+    const base = tmp();
+    const { tool, context } = harness({ base });
+    const n = INLINE_LIMIT + 5000;
+    const outPath = path.join(base, "out.bin");
+    const errPath = path.join(base, "err.bin");
+    const script = `process.stdout.write('x'.repeat(${n})); process.stderr.write('y'.repeat(2048));`;
+    const r = await tool.execute({
+        argv: nodeScript(script),
+        stdout_file: outPath,
+        stderr_file: errPath,
+    }, context);
+    assert.equal(r.metadata.inline_truncated, "yes");
+    assert.equal(r.metadata.stdout_bytes, n);
+    assert.equal(r.metadata.stderr_bytes, 2048);
+    // Regression: both files must be fully flushed before the tool returns.
+    assert.equal(fs.statSync(outPath).size, n);
+    assert.equal(fs.statSync(errPath).size, 2048);
+    assert.equal(fs.readFileSync(outPath, "utf8"), "x".repeat(n));
+});
+
+test("stdin_file delivers raw bytes", async () => {
+    const base = tmp();
+    const inFile = path.join(base, "in.txt");
+    fs.writeFileSync(inFile, "PAYLOAD");
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({
+        argv: nodeScript("process.stdin.on('data', d => process.stdout.write(d));"),
+        stdin_file: inFile,
+    }, context);
+    assert.match(r.content, /--- stdout ---\nPAYLOAD/);
+    assert.equal(r.metadata.stdin, inFile);
+});
+
+test("a stdin read error is reported, not thrown as an unhandled error", async () => {
+    const base = tmp();
+    const inFile = path.join(base, "gone.txt");
+    fs.writeFileSync(inFile, "data");
+    const { tool, context } = harness({
+        base,
+        // Delete the file after validation but before createReadStream opens it.
+        // This fires on every permission assert, so make it idempotent.
+        permission: async () => {
+            if (fs.existsSync(inFile)) fs.unlinkSync(inFile);
+        },
+    });
+    const r = await tool.execute({
+        argv: nodeScript("process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('EOF'));"),
+        stdin_file: inFile,
+    }, context);
+    assert.equal(r.metadata.exit, 0);
+    assert.match(r.metadata.stream_errors ?? "", /stdin_file/);
+    assert.match(r.content, /--- stdout ---\nEOF/);
+});
+
+test("permission denial happens before any output file is created", async () => {
+    const base = tmp();
+    const outPath = path.join(base, "should-not-exist.bin");
+    const { tool, context, asserts } = harness({
+        base,
+        // Deny at the shell action so the call reaches the last gate; the
+        // external_directory gate may also fire for a path-shaped executable.
+        permission: async (input) => {
+            if (input.action === "shell") throw new Error("denied by policy");
+        },
+    });
+    await assert.rejects(
+        () => tool.execute({ argv: nodeScript("0"), stdout_file: outPath }, context),
+        /denied by policy/,
+    );
+    assert.equal(fs.existsSync(outPath), false);
+    assert.equal(asserts.some((a) => a.action === "shell"), true);
+});
+
+test("permission resource uses the user's command line, not the resolved executable", async () => {
+    const base = tmp();
+    const realExe = process.execPath;
+    const map = {
+        bins: new Map([["mytool", { exe: realExe, args: ["-e", "0"], version: "1.0.0", pkg: "mytool" }]]),
+        shims: new Map(),
+    };
+    const { tool, context, asserts } = harness({ base, map });
+    await tool.execute({ argv: ["mytool", "a b", "$x"] }, context);
+    const shell = asserts.find((a) => a.action === "shell");
+    assert.ok(shell);
+    assert.equal(shell.resources[0], 'mytool "a b" "$x"');
+    assert.deepEqual(shell.save, ['mytool "a b" "$x"']);
+    assert.deepEqual(shell.metadata.argv, ["mytool", "a b", "$x"]);
+    assert.equal(shell.metadata.exe, realExe);
+    assert.match(shell.metadata.resolved, /npm bin/);
+});
+
+test("no saved pattern is proposed when the command line contains wildcards", async () => {
+    const { tool, context, asserts } = harness();
+    await tool.execute({ argv: nodeScript("0") }, context);
+    const plain = asserts.find((a) => a.action === "shell");
+    assert.notDeepEqual(plain.save, []);
+
+    const second = harness();
+    await second.tool.execute({
+        argv: [...nodeScript("0"), "file*name"],
+    }, second.context);
+    const wildcard = second.asserts.find((a) => a.action === "shell");
+    assert.deepEqual(wildcard.save, []);
+});
+
+test("paths outside the session directory assert external_directory", async () => {
+    const base = tmp();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "proc-exec-outside-"));
+    roots.push(outside);
+    const { tool, context, asserts } = harness({ base });
+    await tool.execute({ argv: nodeScript("0"), cwd: outside }, context);
+    assert.equal(asserts[0].action, "external_directory");
+    assert.deepEqual(asserts[0].resources, ["*"]);
+    assert.equal(asserts.at(-1).action, "shell");
+});
+
+test("a cwd symlink to outside the session asserts external_directory", async () => {
+    const base = tmp();
+    const outside = tmp();
+    const link = path.join(base, "outside-link");
+    fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
+    const { tool, context, asserts } = harness({ base });
+    await tool.execute({ argv: nodeScript("0"), cwd: link }, context);
+    assert.equal(asserts[0].action, "external_directory");
+});
+
+test("duplicate stdin/output paths are rejected before truncation", async () => {
+    const base = tmp();
+    const shared = path.join(base, "same.bin");
+    fs.writeFileSync(shared, "keep me");
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({
+        argv: nodeScript("0"),
+        stdin_file: shared,
+        stdout_file: shared,
+    }, context);
+    assert.equal(r.metadata.error, "duplicate-path");
+    assert.equal(fs.readFileSync(shared, "utf8"), "keep me");
+
+    const r2 = await tool.execute({
+        argv: nodeScript("0"),
+        stdout_file: shared,
+        stderr_file: shared,
+    }, context);
+    assert.equal(r2.metadata.error, "duplicate-path");
+    assert.equal(fs.readFileSync(shared, "utf8"), "keep me");
+});
+
+test("hard-linked stdin and output paths are rejected before truncation", async () => {
+    const base = tmp();
+    const input = path.join(base, "input.bin");
+    const output = path.join(base, "output.bin");
+    fs.writeFileSync(input, "keep me");
+    fs.linkSync(input, output);
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({
+        argv: nodeScript("0"),
+        stdin_file: input,
+        stdout_file: output,
+    }, context);
+    assert.equal(r.metadata.error, "duplicate-path");
+    assert.equal(fs.readFileSync(input, "utf8"), "keep me");
+});
+
+test("validation errors are returned as replies, not exceptions", async () => {
+    const { tool, context } = harness();
+    assert.equal((await tool.execute({ argv: [] }, context)).metadata.error, "invalid-argv");
+    assert.equal((await tool.execute({ argv: [1] }, context)).metadata.error, "invalid-argv");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), cwd: "does-not-exist" }, context)).metadata.error, "invalid-cwd");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), stdin_file: "missing.txt" }, context)).metadata.error, "invalid-stdin-file");
+    assert.equal((await tool.execute({ argv: ["C:/tools/run.cmd"] }, context)).metadata.error, "shell-shim");
+});
+
+test("timeout kills the process", async () => {
+    const { tool, context } = harness();
+    const r = await tool.execute({
+        argv: nodeScript("setTimeout(() => {}, 10000)"),
+        timeout_ms: 400,
+    }, context);
+    assert.equal(r.metadata.killed, "timeout");
+});
+
+test("session stop (abort signal) kills the process", async () => {
+    const { tool, context } = harness();
+    const ac = new AbortController();
+    context.signal = ac.signal;
+    const promise = tool.execute({ argv: nodeScript("setTimeout(() => {}, 10000)") }, context);
+    setTimeout(() => ac.abort(), 200);
+    const r = await promise;
+    assert.equal(r.metadata.killed, "session-stop");
+});
+
+test("a missing executable produces a spawn-failed reply", async () => {
+    const { tool, context } = harness();
+    const r = await tool.execute({ argv: [path.join(tmp(), "no-such-exe.exe")] }, context);
+    assert.equal(r.metadata.error, "spawn-failed");
+});
+
+// ---------------------------------------------------------------------------
+// Pre-spawn validation and path resolution
+// ---------------------------------------------------------------------------
+
+test("output paths pointing at directories are rejected before spawn or prompts", async () => {
+    const base = tmp();
+    const outDir = path.join(base, "outdir");
+    const errDir = path.join(base, "errdir");
+    fs.mkdirSync(outDir);
+    fs.mkdirSync(errDir);
+    const { tool, context, asserts } = harness({ base });
+
+    const stdout = await tool.execute({
+        argv: nodeScript("process.stdout.write('SHOULD NOT RUN')"),
+        stdout_file: outDir,
+    }, context);
+    assert.equal(stdout.metadata.error, "invalid-stdout-file");
+    assert.match(stdout.metadata.hint, /directory/);
+    assert.equal(stdout.content.includes("SHOULD NOT RUN"), false);
+
+    const stderr = await tool.execute({
+        argv: nodeScript("process.stderr.write('SHOULD NOT RUN')"),
+        stderr_file: errDir,
+    }, context);
+    assert.equal(stderr.metadata.error, "invalid-stderr-file");
+
+    // The rejection is a pre-spawn reply: no permission assert was reached.
+    assert.equal(asserts.length, 0);
+});
+
+test("output paths pointing at non-regular files are rejected before spawn or prompts", {
+    skip: process.platform === "win32",
+}, async () => {
+    const base = tmp();
+    const socketPath = path.join(base, "output.sock");
+    const server = net.createServer();
+    await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, resolve);
+    });
+
+    try {
+        const { tool, context, asserts } = harness({ base });
+        const result = await tool.execute({
+            argv: nodeScript("process.stdout.write('SHOULD NOT RUN')"),
+            stdout_file: socketPath,
+        }, context);
+
+        assert.equal(result.metadata.error, "invalid-stdout-file");
+        assert.match(result.metadata.hint, /non-regular file/);
+        assert.equal(result.content.includes("SHOULD NOT RUN"), false);
+        assert.equal(asserts.length, 0);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+test("a stdin_file pointing at a directory is rejected", async () => {
+    const base = tmp();
+    const dir = path.join(base, "indir");
+    fs.mkdirSync(dir);
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({ argv: nodeScript("0"), stdin_file: dir }, context);
+    assert.equal(r.metadata.error, "invalid-stdin-file");
+});
+
+test("relative cwd and file paths resolve against the session directory", async () => {
+    const base = tmp();
+    const work = path.join(base, "work");
+    fs.mkdirSync(work);
+    fs.writeFileSync(path.join(work, "in.txt"), "REL");
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({
+        argv: nodeScript("process.stdin.on('data', d => process.stdout.write(d));"),
+        cwd: "work",
+        stdin_file: "work/in.txt",
+        stdout_file: "work/nested/out.txt",
+    }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.cwd, resolveRealPath(work));
+    assert.equal(r.metadata.stdout_file, path.join(r.metadata.cwd, "nested", "out.txt"));
+    // Parent directories of an output file are created on demand.
+    assert.equal(fs.readFileSync(path.join(work, "nested", "out.txt"), "utf8"), "REL");
+});
+
+test("a path-shaped argv[0] participates in the external_directory check", async () => {
+    const { tool, context, asserts } = harness();
+    const r = await tool.execute({ argv: nodeScript("0") }, context);
+    assert.equal(r.metadata.error, undefined);
+    const ext = asserts.find((a) => a.action === "external_directory");
+    assert.ok(ext, "an executable outside the session should be checked");
+    assert.ok(ext.metadata.paths.includes(resolveRealPath(process.execPath)));
+});
+
+test("a stdin_file outside the session asserts external_directory", async () => {
+    const base = tmp();
+    const outside = tmp();
+    roots.push(outside);
+    const inFile = path.join(outside, "in.txt");
+    fs.writeFileSync(inFile, "X");
+    const { tool, context, asserts } = harness({ base });
+    await tool.execute({ argv: nodeScript("process.stdin.resume();"), stdin_file: inFile }, context);
+    const ext = asserts.find((a) => a.action === "external_directory");
+    assert.ok(ext);
+    assert.ok(ext.metadata.paths.some((p) => p === resolveRealPath(inFile)));
+});
+
+test("a relative path-shaped argv[0] is resolved against cwd", async () => {
+    const { tool, context, base } = harness();
+    const rel = path.relative(base, process.execPath);
+    const r = await tool.execute({ argv: [rel, "-e", "process.stdout.write('relative-ok')"] }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.exit, 0);
+    assert.match(r.content, /relative-ok/);
+});
+
+test("a relative path-shaped argv[0] is resolved against an overridden cwd", async () => {
+    const base = tmp();
+    const work = path.join(base, "work");
+    fs.mkdirSync(work);
+    const { tool, context } = harness({ base });
+    const rel = path.relative(work, process.execPath);
+    const r = await tool.execute({
+        argv: [rel, "-e", "process.stdout.write('work-ok')"],
+        cwd: "work",
+    }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.exit, 0);
+    assert.match(r.content, /work-ok/);
+});
+
+test("a relative argv[0] resolving outside the session is checked as external", async () => {
+    const base = tmp();
+    const { tool, context, asserts } = harness({ base });
+    // path.relative() from the session dir to node is "../.."-shaped: the
+    // user wrote a relative path, but it resolves outside the session.
+    const rel = path.relative(base, process.execPath);
+    const r = await tool.execute({ argv: [rel, "-e", "0"] }, context);
+    assert.equal(r.metadata.error, undefined);
+    const ext = asserts.find((a) => a.action === "external_directory");
+    assert.ok(ext, "the resolved executable path is checked, not the literal argv[0]");
+    assert.ok(ext.metadata.paths.includes(resolveRealPath(process.execPath)));
+    const shell = asserts.find((a) => a.action === "shell");
+    assert.equal(path.isAbsolute(shell.metadata.exe), true);
+    assert.equal(fs.existsSync(shell.metadata.exe), true);
+});
+
+test("a missing node on PATH produces an actionable hint", (t) => {
+    const old = process.env.PATH;
+    process.env.PATH = tmp(); // a directory with no node executable
+    t.after(() => { process.env.PATH = old; });
+    const map = {
+        bins: new Map([["mytool", {
+            exe: "node", args: ["missing-entry.js"], version: "1.0.0", pkg: "mytool",
+        }]]),
+        shims: new Map(),
+    };
+    const { tool, context } = harness({ map });
+    return (async () => {
+        const r = await tool.execute({ argv: ["mytool"] }, context);
+        assert.equal(r.metadata.error, "spawn-failed");
+        assert.match(r.metadata.hint, /node was not found on PATH/);
+    })();
+});
+
+// ---------------------------------------------------------------------------
+// Grandchildren inheriting the stdio pipes must not hang the tool
+// ---------------------------------------------------------------------------
+
+// The direct child spawns a grandchild with stdio: "inherit", so the
+// grandchild holds the tool's stdout/stderr pipes open long after the direct
+// child is gone. 'close' waits for EOF on those pipes; only the exit grace
+// timer can settle the call.
+const grandchildScript = (exitAfterMs) => [
+    "const { spawn } = require('node:child_process');",
+    `spawn(${JSON.stringify(process.execPath)}, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'inherit' });`,
+    exitAfterMs === null
+        ? "setTimeout(() => {}, 10000);"
+        : `setTimeout(() => process.exit(0), ${exitAfterMs});`,
+].join(" ");
+
+test("the exit grace is short enough not to stall the tool", () => {
+    assert.ok(EXIT_GRACE_MS > 0 && EXIT_GRACE_MS < 10_000);
+});
+
+test("a timeout still settles when a grandchild keeps stdio open", async () => {
+    const { tool, context } = harness();
+    const start = Date.now();
+    const r = await tool.execute({
+        argv: nodeScript(grandchildScript(null)),
+        timeout_ms: 300,
+    }, context);
+    assert.equal(r.metadata.killed, "timeout");
+    assert.equal(r.metadata.error, undefined);
+    assert.ok(Date.now() - start < 6000, "settled without waiting for the grandchild");
+});
+
+test("a normal exit still settles when a grandchild keeps stdio open", async () => {
+    const { tool, context } = harness();
+    const start = Date.now();
+    const r = await tool.execute({ argv: nodeScript(grandchildScript(250)) }, context);
+    assert.equal(r.metadata.killed, "none");
+    assert.equal(r.metadata.exit, 0);
+    assert.ok(Date.now() - start < 6000, "settled without waiting for the grandchild");
+});
+
+// Windows/libuv does not let a grandchild re-inherit an anonymous stdio pipe,
+// so the real-process tests above cannot force a delayed 'close' there. Drive
+// the same path deterministically with a child that emits 'exit' but never
+// 'close', keeping its stdout/stderr open.
+function fakeChild({ exitAfterMs = 10, code = 0, signal = null } = {}) {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.killSignal = null;
+    child.kill = (sig) => {
+        child.killSignal = sig;
+        clearTimeout(child.exitTimer);
+        setImmediate(() => child.emit("exit", null, sig));
+    };
+    if (exitAfterMs !== null) {
+        child.exitTimer = setTimeout(() => child.emit("exit", code, signal), exitAfterMs);
+    }
+    return child;
+}
+
+const graceHarness = (childRef) => harness({
+    toolOptions: {
+        exitGraceMs: 50,
+        spawn: () => {
+            childRef.current = fakeChild(childRef.spec ?? {});
+            return childRef.current;
+        },
+    },
+});
+
+test("the exit grace settles with real exit info when stdio never reaches EOF", async () => {
+    const ref = { spec: { exitAfterMs: 10, code: 7 }, current: null };
+    const { tool, context } = graceHarness(ref);
+    const start = Date.now();
+    const r = await tool.execute({ argv: nodeScript("0") }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.exit, 7, "the 'exit' code is preserved");
+    assert.equal(r.metadata.killed, "none");
+    assert.ok(Date.now() - start < 2000, "did not wait indefinitely for 'close'");
+    assert.equal(ref.current.stdout.destroyed, true);
+    assert.equal(ref.current.stderr.destroyed, true);
+    assert.equal(ref.current.stdin.destroyed, true);
+});
+
+test("a timeout settles through the exit grace even without 'close'", async () => {
+    const ref = { spec: { exitAfterMs: null }, current: null };
+    const { tool, context } = graceHarness(ref);
+    const r = await tool.execute({ argv: nodeScript("0"), timeout_ms: 20 }, context);
+    assert.equal(r.metadata.killed, "timeout");
+    assert.equal(r.metadata.exit, "SIGKILL");
+    assert.equal(ref.current.killSignal, "SIGKILL");
+    assert.equal(ref.current.stdout.destroyed, true);
+});
+
+test("a normal 'close' clears the exit grace so streams are left intact", async () => {
+    const ref = { spec: { exitAfterMs: 10, code: 0 }, current: null };
+    const { tool, context } = graceHarness(ref);
+    const promise = tool.execute({ argv: nodeScript("0") }, context);
+    // Let 'exit' arm the grace timer, then deliver a real 'close' first.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    ref.current.emit("close", 0, null);
+    const r = await promise;
+    assert.equal(r.metadata.exit, 0);
+    // Past the grace deadline: if the timer had not been cleared it would have
+    // destroyed these streams and settled a second time.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(ref.current.stdout.destroyed, false);
+    assert.equal(ref.current.stderr.destroyed, false);
+});
+
+// ---------------------------------------------------------------------------
+// Output-file backpressure
+// ---------------------------------------------------------------------------
+
+// Regression: resume() used to remove the writer's error/close listeners on
+// the first pause/resume cycle. A file error during a later pause then left
+// child.stdout paused, so the tool waited for timeout_ms and reported
+// killed=timeout instead of the real exit.
+test("an output file error after a pause/resume cycle still releases the child", async (t) => {
+    const original = fs.createWriteStream;
+    let writerCreated;
+    const writerReady = new Promise((resolve) => { writerCreated = resolve; });
+    // createWriteStream is the one stream the tool opens internally, so this
+    // stands in for a file that fails mid-write. Every write() returns false to
+    // force a pause on each chunk.
+    fs.createWriteStream = () => {
+        const w = new EventEmitter();
+        w.writable = true;
+        w.destroyed = false;
+        w.write = () => false;
+        w.end = () => { w.writable = false; w.emit("finish"); };
+        w.destroy = () => { w.destroyed = true; w.writable = false; w.emit("close"); };
+        writerCreated(w);
+        return w;
+    };
+    t.after(() => { fs.createWriteStream = original; });
+
+    let child;
+    const { tool, context } = harness({
+        toolOptions: {
+            exitGraceMs: 50,
+            spawn: () => {
+                child = new EventEmitter();
+                child.stdout = new PassThrough();
+                child.stderr = new PassThrough();
+                child.stdin = new PassThrough();
+                child.killSignal = null;
+                child.kill = (sig) => {
+                    child.killSignal = sig;
+                    setImmediate(() => {
+                        child.emit("exit", null, sig);
+                        child.emit("close", null, sig);
+                    });
+                };
+                child.stdout.on("end", () => {
+                    child.emit("exit", 0, null);
+                    child.emit("close", 0, null);
+                });
+                return child;
+            },
+        },
+    });
+
+    const promise = tool.execute({
+        argv: nodeScript("0"),
+        stdout_file: "out.bin",
+        timeout_ms: 1000,
+    }, context);
+
+    const w = await writerReady;
+    await new Promise((r) => setImmediate(r));
+
+    // First chunk -> pause; drain -> resume (this used to strip the error/close
+    // listeners). Second chunk -> pause again.
+    child.stdout.write(Buffer.from("a".repeat(1000)));
+    await new Promise((r) => setImmediate(r));
+    w.emit("drain");
+    await new Promise((r) => setImmediate(r));
+    child.stdout.write(Buffer.from("b".repeat(1000)));
+    await new Promise((r) => setImmediate(r));
+
+    // The output file dies while the child stream is paused for the 2nd time.
+    w.emit("error", new Error("ENOSPC"));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(child.stdout.isPaused(), false, "the paused child stream was released");
+
+    child.stdout.end();
+    child.stderr.end();
+
+    const r = await promise;
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.killed, "none", "the timeout never fired");
+    assert.equal(r.metadata.exit, 0);
+    assert.equal(child.killSignal, null, "the child was never killed");
+    assert.match(r.metadata.stream_errors ?? "", /ENOSPC/);
+});

@@ -1,0 +1,267 @@
+// Resolve bare command names to launchable executables without a shell.
+//
+// npm's Windows shims (.cmd/.ps1) cannot be spawned with shell:false, so a
+// bare name is mapped to the package's real target, read from the "bin"
+// fields of packages under <npm prefix>\node_modules (top level + one scoped
+// level). npm's own Windows shim rule is followed: an .exe target launches
+// directly, any other target launches through node. On POSIX an executable
+// script target already carries its own shebang, so it launches directly.
+// On a name collision the higher semver version wins, and a launchable bin
+// always wins over a bin whose target is a shell script.
+//
+// Bare names may already include their extension ("node.exe", "tool.cmd"):
+// PATH probing tries those verbatim instead of appending a second extension,
+// and a bare shell-script name is rejected with an explicit shell-shim error.
+//
+// The prefix is derived from %APPDATA% (environment-based: no machine paths
+// in tracked files) and can be overridden with the plugin option npmPrefix.
+// On POSIX there is no default prefix: global npm bins are real executables
+// on PATH, which findOnPath handles.
+
+import fs from "node:fs";
+import path from "node:path";
+
+const SHIM_EXTS = [".cmd", ".bat", ".ps1"];
+const WIN = process.platform === "win32";
+
+export function npmPrefix(override) {
+    if (typeof override === "string" && override !== "") return override;
+    if (process.env.APPDATA) return path.join(process.env.APPDATA, "npm");
+    return null;
+}
+
+// Semver comparison (major.minor.patch + prerelease identifiers). Build
+// metadata is ignored. Non-numeric core segments are treated as 0 so garbage
+// versions still produce a stable ordering instead of NaN comparisons.
+function parseVersion(v) {
+    const s = String(v ?? "").trim().replace(/^v(?=\d)/i, "").split("+")[0];
+    const dash = s.indexOf("-");
+    const core = dash === -1 ? s : s.slice(0, dash);
+    const pre = dash === -1 ? "" : s.slice(dash + 1);
+    const parts = core.split(".").map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+    return {
+        numbers: [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0],
+        pre: pre === "" ? [] : pre.split("."),
+    };
+}
+
+export function compareVersions(a, b) {
+    const A = parseVersion(a);
+    const B = parseVersion(b);
+    for (let i = 0; i < 3; i++) {
+        if (A.numbers[i] !== B.numbers[i]) return A.numbers[i] < B.numbers[i] ? -1 : 1;
+    }
+    // A version with no prerelease outranks one that has it.
+    if (A.pre.length === 0 && B.pre.length === 0) return 0;
+    if (A.pre.length === 0) return 1;
+    if (B.pre.length === 0) return -1;
+    const n = Math.max(A.pre.length, B.pre.length);
+    for (let i = 0; i < n; i++) {
+        const x = A.pre[i];
+        const y = B.pre[i];
+        if (x === undefined) return -1;
+        if (y === undefined) return 1;
+        if (x === y) continue;
+        const xn = /^\d+$/.test(x);
+        const yn = /^\d+$/.test(y);
+        if (xn && yn) return Number(x) < Number(y) ? -1 : 1;
+        if (xn) return -1; // numeric identifiers sort before alphanumeric
+        if (yn) return 1;
+        return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+function binEntries(pkg, dirName) {
+    const bin = pkg.bin;
+    if (!bin) return [];
+    if (typeof bin === "string") {
+        return [[pkg.name?.split("/").pop() ?? dirName, bin]];
+    }
+    return Object.entries(bin);
+}
+
+function isExecutable(p) {
+    try {
+        fs.accessSync(p, fs.constants.X_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function collect(pkgDir, dirName, out) {
+    let pkg;
+    try {
+        pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+    } catch {
+        return; // not a package we can read a bin from; skip silently
+    }
+    for (const [name, target] of binEntries(pkg, dirName)) {
+        if (typeof target !== "string" || target === "") continue;
+        const abs = path.resolve(pkgDir, target);
+        const ext = path.extname(abs).toLowerCase();
+        if (SHIM_EXTS.includes(ext)) {
+            // The package's bin is itself a shell script: not launchable here.
+            // A launchable bin from another package always wins over a shim,
+            // and the two maps stay mutually exclusive for a given name.
+            if (!out.bins.has(name)) out.shims.set(name, abs);
+            continue;
+        }
+        const direct = ext === ".exe" || (!WIN && isExecutable(abs));
+        const entry = direct
+            ? { exe: abs, args: [] }
+            : { exe: "node", args: [abs] }; // npm runs non-exe bins through node
+        const prev = out.bins.get(name);
+        if (!prev || compareVersions(pkg.version, prev.version) > 0) {
+            out.shims.delete(name);
+            out.bins.set(name, { ...entry, version: pkg.version ?? "0.0.0", pkg: pkg.name ?? dirName });
+        }
+    }
+}
+
+// Returns { bins: Map<name, {exe, args, version, pkg}>, shims: Map<name, path> }.
+export function buildShimMap(prefix) {
+    const out = { bins: new Map(), shims: new Map() };
+    if (!prefix) return out;
+    const nm = path.join(prefix, "node_modules");
+    let entries;
+    try {
+        entries = fs.readdirSync(nm, { withFileTypes: true });
+    } catch {
+        return out;
+    }
+    for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        if (ent.name.startsWith("@")) {
+            let scoped;
+            try {
+                scoped = fs.readdirSync(path.join(nm, ent.name), { withFileTypes: true });
+            } catch {
+                continue;
+            }
+            for (const s of scoped) {
+                if (!s.isDirectory() || s.name.startsWith(".")) continue;
+                collect(path.join(nm, ent.name, s.name), s.name, out);
+            }
+        } else {
+            collect(path.join(nm, ent.name), ent.name, out);
+        }
+    }
+    return out;
+}
+
+// Windows PATH entries are sometimes wrapped in quotes, which otherwise end
+// up as part of the candidate filename. Only strip a matched pair of quotes.
+function cleanPathEntry(entry) {
+    const trimmed = entry.trim();
+    if (trimmed.length >= 2) {
+        const first = trimmed[0];
+        const last = trimmed[trimmed.length - 1];
+        if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+            return trimmed.slice(1, -1);
+        }
+    }
+    return trimmed;
+}
+
+export function findOnPath(name) {
+    const dirs = (process.env.PATH ?? "")
+        .split(path.delimiter)
+        .map(cleanPathEntry)
+        .filter(Boolean);
+    // If the name already carries one of the extensions we probe (e.g.
+    // "node.exe" or "tool.cmd"), try it verbatim instead of appending a second
+    // extension and looking for "node.exe.exe" / "tool.cmd.cmd".
+    const ext = path.extname(name).toLowerCase();
+    const hasExecExt = WIN && ([".exe", ".com"].includes(ext));
+    const hasShimExt = WIN && SHIM_EXTS.includes(ext);
+    const execExts = WIN ? (hasExecExt ? [""] : [".exe", ".com"]) : [""];
+    const shimExts = WIN ? (hasShimExt ? [""] : SHIM_EXTS) : [];
+    let shim = null;
+    for (const dir of dirs) {
+        for (const suffix of execExts) {
+            const cand = path.join(dir, name + suffix);
+            try {
+                if (!fs.statSync(cand).isFile()) continue;
+                if (!WIN) fs.accessSync(cand, fs.constants.X_OK);
+                return { exe: cand, args: [] };
+            } catch { /* keep looking */ }
+        }
+        for (const suffix of shimExts) {
+            const cand = path.join(dir, name + suffix);
+            try {
+                if (fs.statSync(cand).isFile()) {
+                    if (!shim) shim = cand;
+                    break;
+                }
+            } catch { /* keep looking */ }
+        }
+    }
+    return { shim };
+}
+
+// Resolves argv[0] to a spawn target. Returns { exe, args, via? } on success
+// or { error, hint? } on failure; the caller turns a failure into a reply.
+export function resolveCommand(name, map) {
+    if (typeof name !== "string" || name.trim() === "") {
+        return { error: "empty-command", hint: "argv[0] must be a non-empty command name or path" };
+    }
+    // Path-shaped argv[0]: pass through as written (the caller resolves
+    // relative paths against cwd before spawning); reject shell shims loudly.
+    if (/[\\/]/.test(name)) {
+        const ext = path.extname(name).toLowerCase();
+        if (SHIM_EXTS.includes(ext)) {
+            return {
+                error: "shell-shim",
+                hint: `${name} is a shell shim and cannot be launched without a shell; pass the real executable, or the bare npm name to use the resolved package entry`,
+            };
+        }
+        return { exe: name, args: [], via: "explicit path" };
+    }
+    const hit = map.bins.get(name);
+    if (hit) {
+        // Pin node to a real executable when possible; leave it bare so the
+        // ENOENT hint still fires when node is missing from PATH entirely.
+        let exe = hit.exe;
+        if (exe === "node") {
+            const found = findOnPath("node");
+            if (found.exe) exe = found.exe;
+        }
+        const args = [...hit.args];
+        return {
+            exe,
+            args,
+            via: `npm bin '${name}' (${hit.pkg} ${hit.version}) -> ${exe}${args.length ? " " + args.join(" ") : ""}`,
+        };
+    }
+    const shimTarget = map.shims.get(name);
+    if (shimTarget) {
+        return {
+            error: "shell-shim",
+            hint: `the npm package bin '${name}' points at the shell script ${shimTarget}, which cannot be launched without a shell`,
+        };
+    }
+    // A bare name that already ends in a shell-shim extension can never be
+    // launched without a shell. Say so explicitly rather than letting
+    // findOnPath() append another extension and end up with a confusing
+    // "not-found".
+    if (SHIM_EXTS.includes(path.extname(name).toLowerCase())) {
+        return {
+            error: "shell-shim",
+            hint: `'${name}' names a shell script and cannot be launched without a shell; pass the real executable, or run the script through its interpreter (e.g. powershell -NoProfile -File <script>)`,
+        };
+    }
+    const onPath = findOnPath(name);
+    if (onPath.exe) return { exe: onPath.exe, args: [], via: "PATH" };
+    if (onPath.shim) {
+        return {
+            error: "shell-shim",
+            hint: `'${name}' resolves to the shell script ${onPath.shim} on PATH, which cannot be launched without a shell; use the underlying executable, or run a script file through its interpreter (e.g. powershell -NoProfile -File <script>)`,
+        };
+    }
+    return {
+        error: "not-found",
+        hint: `no executable '${name}' on PATH and no npm package bin named '${name}' under the npm prefix; check the name, or pass a full path to an executable`,
+    };
+}

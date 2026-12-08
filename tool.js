@@ -1,0 +1,602 @@
+// proc-exec tool: launches processes with an argument array
+// (child_process.spawn, shell:false) so arguments carrying quotes, $, backticks,
+// JSON, CSS selectors, JavaScript or non-ASCII text reach the executable
+// verbatim. There is no shell boundary to corrupt them, and malformed input
+// fails at JSON parse time instead of surfacing later as a misleading
+// downstream error.
+//
+// This module deliberately does not import @opencode/plugin so the tool logic
+// can be unit-tested with a plain context object. index.js is the thin plugin
+// entry that registers createTool() through ctx.tool.transform.
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { resolveCommand } from "./resolver.js";
+
+export const INLINE_LIMIT = 32 * 1024; // bytes kept inline per stream
+export const DEFAULT_TIMEOUT_MS = 120_000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+export const FLUSH_GRACE_MS = 5_000; // safety net so a stuck output file never hangs the tool
+export const EXIT_GRACE_MS = 2_000; // cap the wait for stdio EOF once the direct child has exited
+
+const DESCRIPTION = [
+    "Launches a process with an argument array. No shell parses the arguments.",
+    "",
+    "Prefer this over the shell tool whenever any argument contains quotes,",
+    "backslashes, $, backticks, JSON, CSS selectors, JavaScript, or non-ASCII",
+    "text (e.g. Cyrillic UI labels): hand-quoting those through a shell corrupts",
+    "them silently, and the failure surfaces later as a misleading \"element not",
+    "found\"-style error. Each argv element reaches the executable verbatim.",
+    "",
+    "argv[0] is a command name or a path. Bare npm commands (playwright-cli,",
+    "opencode, …) are resolved to their package entry automatically; real",
+    "executables are found on PATH; a name that resolves to nothing fails with",
+    "a clear error. There are no pipes, redirection, globs or variable",
+    "expansion: when you need shell logic, write it to a script file and launch",
+    "the script.",
+    "",
+    "Returns the exit code with stdout/stderr inline (truncated), or byte-exact",
+    "in the files named by stdout_file/stderr_file. Launches assert the 'shell'",
+    "permission (and 'external_directory' for paths outside the session",
+    "directory); the permission resource is the command line as you wrote it.",
+].join("\n");
+
+const INPUT = {
+    type: "object",
+    properties: {
+        argv: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            description:
+                "Command name or executable path, followed by arguments — one element per " +
+                "argument. Bare npm shim names resolve to their package entry; PATH is " +
+                "searched for real executables. Elements pass through verbatim: no quoting, " +
+                "expansion or globbing is applied.",
+        },
+        cwd: {
+            type: "string",
+            description:
+                "Working directory for the process. Relative paths resolve against the session " +
+                "directory. Defaults to the session's directory.",
+        },
+        stdin_file: {
+            type: "string",
+            description:
+                "Path whose raw bytes become the process's stdin — for payloads too large or too " +
+                "quote-dense for argv. Relative paths resolve against the session directory.",
+        },
+        stdout_file: {
+            type: "string",
+            description:
+                "Path receiving stdout as raw bytes, unencoded by any console codepage. The inline " +
+                "copy stays truncated. Relative paths resolve against the session directory.",
+        },
+        stderr_file: {
+            type: "string",
+            description:
+                "Path receiving stderr as raw bytes, same contract as stdout_file. Relative paths " +
+                "resolve against the session directory.",
+        },
+        timeout_ms: {
+            type: "number",
+            minimum: 1,
+            description:
+                "Kill the process after this many milliseconds. Default 120000. Session stop also " +
+                "kills it.",
+        },
+    },
+    required: ["argv"],
+    additionalProperties: false,
+};
+
+// Field values are user/argv-derived. Without escaping, a value containing a
+// newline can forge extra `key=value` lines or even a `--- stdout ---` marker.
+export function escapeField(v) {
+    return String(v).replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+}
+
+// The single report renderer: every response path (validation errors,
+// resolution errors, spawn failures, success) renders through this, so the
+// documented contract is one shape. Data stays separate from rendering, and
+// the same fields are also returned as structured Tool.Result.metadata.
+export function renderReport(fields, streams) {
+    const entries = Object.entries(fields);
+    const lines = entries.map(([k, v]) => `${k}=${escapeField(v)}`);
+    const metadata = Object.fromEntries(entries);
+    if (streams.streamErrors.length > 0) {
+        const joined = streams.streamErrors.join("; ");
+        lines.push(`stream_errors=${escapeField(joined)}`);
+        metadata.stream_errors = joined;
+    }
+    lines.push("--- stdout ---", streams.stdout === "" ? "(empty)" : streams.stdout);
+    lines.push("--- stderr ---", streams.stderr === "" ? "(empty)" : streams.stderr);
+    return { content: lines.join("\n"), metadata };
+}
+
+// Pre-spawn failures never ran a process; both streams are empty.
+export function reply(fields) {
+    return renderReport(fields, { stdout: "", stderr: "", streamErrors: [] });
+}
+
+// First INLINE_LIMIT bytes of buf, UTF-8-decoded. The cap is defensive: the
+// stdout/stderr data handlers already stop buffering at INLINE_LIMIT. The
+// report's inline_truncated flag comes from the stream byte totals instead.
+export function decodeInline(buf) {
+    const head = buf.length > INLINE_LIMIT ? buf.subarray(0, INLINE_LIMIT) : buf;
+    return new TextDecoder("utf-8").decode(head);
+}
+
+// Unambiguous, newline-free rendering of the command line used for permission
+// rules and prompts. Unsafe elements are JSON-quoted so argument boundaries
+// stay visible; wildcard characters in the result opt out of saved approvals.
+const SAFE_ARG = /^[A-Za-z0-9_\-./:=@%+,~]+$/;
+export function renderCommandLine(argv) {
+    return argv
+        .map((a) => (SAFE_ARG.test(a) && a !== "" ? a : JSON.stringify(a)))
+        .join(" ");
+}
+
+export async function sessionDir(ctx, context) {
+    try {
+        const s = await ctx.session.get({ sessionID: context.sessionID });
+        const d = s?.location?.directory;
+        if (typeof d === "string" && d !== "") return d;
+    } catch { /* fall through */ }
+    // ctx.location is the plugin instance's location, not necessarily the
+    // session's; it is only a last resort when the session lookup fails.
+    return ctx.location?.directory ?? process.cwd();
+}
+
+export function resolveFileInput(baseDir, p) {
+    return path.isAbsolute(p) ? path.normalize(p) : path.resolve(baseDir, p);
+}
+
+// On Windows, CreateProcess resolves a relative application path against the
+// parent process's working directory, not the child's `cwd` option. Resolve
+// path-shaped argv[0] explicitly so "./bin/tool" means "bin/tool under cwd"
+// rather than "bin/tool under the OpenCode server's cwd".
+export function resolveSpawnExe(cwd, exe) {
+    return path.isAbsolute(exe) ? path.normalize(exe) : resolveFileInput(cwd, exe);
+}
+
+// Resolve existing symlinks, including those in parent directories of an
+// output file that does not exist yet. Return null if filesystem state cannot
+// be verified; callers must treat that as outside the trusted boundary.
+export function resolveRealPath(p) {
+    const resolve = (absolute, visited) => {
+        let candidate = absolute;
+        const remainder = [];
+        while (true) {
+            try {
+                const resolved = fs.realpathSync.native(candidate);
+                return path.resolve(resolved, ...remainder);
+            } catch (e) {
+                if (e.code !== "ENOENT" && e.code !== "ENOTDIR") return null;
+                try {
+                    if (fs.lstatSync(candidate).isSymbolicLink()) {
+                        const linkPath = path.resolve(candidate);
+                        if (visited.has(linkPath)) return null;
+                        const target = fs.readlinkSync(candidate);
+                        const destination = path.resolve(path.dirname(candidate), target, ...remainder);
+                        const nextVisited = new Set(visited);
+                        nextVisited.add(linkPath);
+                        return resolve(destination, nextVisited);
+                    }
+                } catch (statError) {
+                    if (statError.code !== "ENOENT" && statError.code !== "ENOTDIR") return null;
+                }
+                const parent = path.dirname(candidate);
+                if (parent === candidate) return null;
+                remainder.unshift(path.basename(candidate));
+                candidate = parent;
+            }
+        }
+    };
+    return resolve(path.resolve(p), new Set());
+}
+
+function isUnder(base, p) {
+    const rel = path.relative(base, p);
+    return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+export function normalizeTimeoutMs(value) {
+    if (!Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS;
+    return Math.max(1, Math.min(Math.floor(value), MAX_TIMEOUT_MS));
+}
+
+// Ends the output streams, then calls done() once they are flushed. Each
+// stream contributes exactly one signal (finish or error): passing a callback
+// to .end() as well would double-count it, because end(cb) itself listens for
+// 'finish'. The grace timer guarantees done() even if a stream gets stuck.
+export function flushAndResolve(outFiles, done, graceMs = FLUSH_GRACE_MS) {
+    const pending = outFiles.filter((o) => !o.stream.destroyed);
+    if (pending.length === 0) {
+        done();
+        return;
+    }
+    let left = pending.length;
+    let called = false;
+    let grace;
+    const finish = () => {
+        if (called) return;
+        called = true;
+        clearTimeout(grace);
+        done();
+    };
+    grace = setTimeout(finish, graceMs);
+    grace.unref?.();
+    for (const o of pending) {
+        let settled = false;
+        const tick = () => {
+            if (settled) return;
+            settled = true;
+            o.stream.removeListener("finish", tick);
+            o.stream.removeListener("error", tick);
+            if (--left === 0) finish();
+        };
+        o.stream.once("finish", tick);
+        o.stream.once("error", tick);
+        o.stream.end(); // no callback: 'finish'/'error' above are the only signals
+    }
+}
+
+// `options` is an internal test seam: it lets the suite inject a child-process
+// stand-in and a short exit grace so the post-exit safety net can be driven
+// deterministically. In production the real spawn and EXIT_GRACE_MS are used.
+export function createTool(ctx, getShimMap, options = {}) {
+    const spawnProcess = options.spawn ?? spawn;
+    const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
+    return {
+        name: "proc_exec",
+        description: DESCRIPTION,
+        input: INPUT,
+        options: { codemode: true },
+        execute: async (input, context) => {
+            const argv = Array.isArray(input?.argv) ? input.argv : null;
+            if (argv === null || argv.length === 0 || argv.some((a) => typeof a !== "string")) {
+                return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
+            }
+            const res = resolveCommand(argv[0], getShimMap());
+            if (res.error) {
+                return reply({
+                    error: res.error,
+                    command: argv[0],
+                    ...(res.hint ? { hint: res.hint } : {}),
+                });
+            }
+
+            const baseDir = await sessionDir(ctx, context);
+            const cwdInput = typeof input?.cwd === "string" && input.cwd !== "" ? input.cwd : null;
+            let cwd = cwdInput ? resolveFileInput(baseDir, cwdInput) : baseDir;
+            try {
+                if (!fs.statSync(cwd).isDirectory()) throw new Error("not a directory");
+            } catch {
+                return reply({ error: "invalid-cwd", cwd, hint: "cwd does not exist or is not a directory" });
+            }
+            cwd = resolveRealPath(cwd);
+            if (!cwd) {
+                return reply({ error: "invalid-cwd", cwd: cwdInput ?? baseDir, hint: "cwd could not be resolved" });
+            }
+
+            const spawnExe = res.via === "explicit path"
+                ? resolveSpawnExe(cwd, res.exe)
+                : res.exe;
+
+            let stdinAbs = null;
+            if (typeof input?.stdin_file === "string" && input.stdin_file !== "") {
+                stdinAbs = resolveFileInput(baseDir, input.stdin_file);
+                try {
+                    if (!fs.statSync(stdinAbs).isFile()) throw new Error("not a file");
+                } catch {
+                    return reply({ error: "invalid-stdin-file", path: stdinAbs, hint: "stdin_file does not exist or is not a file" });
+                }
+                stdinAbs = resolveRealPath(stdinAbs);
+                if (!stdinAbs) {
+                    return reply({ error: "invalid-stdin-file", path: input.stdin_file, hint: "stdin_file could not be resolved" });
+                }
+            }
+
+            const outPaths = [];
+            for (const [field, label] of [["stdout_file", "stdout"], ["stderr_file", "stderr"]]) {
+                const p = input?.[field];
+                if (typeof p !== "string" || p === "") continue;
+                const abs = resolveRealPath(resolveFileInput(baseDir, p));
+                if (!abs) {
+                    return reply({ error: `invalid-${label}-file`, path: p, hint: "output path could not be resolved" });
+                }
+                // createWriteStream() opens asynchronously. Reject existing
+                // non-regular targets up front: FIFOs and device/socket nodes
+                // are not output files and may block or have unintended effects.
+                try {
+                    const stat = fs.statSync(abs);
+                    if (!stat.isFile()) {
+                        const hint = stat.isDirectory()
+                            ? `${field} points at a directory, not a file`
+                            : `${field} points at a non-regular file`;
+                        return reply({
+                            error: `invalid-${label}-file`,
+                            path: abs,
+                            hint,
+                        });
+                    }
+                } catch (e) {
+                    if (e.code !== "ENOENT" && e.code !== "ENOTDIR") {
+                        return reply({ error: `invalid-${label}-file`, path: abs, code: e.code ?? "unknown" });
+                    }
+                }
+                outPaths.push({ label, abs });
+            }
+
+            // Reject aliasing before any stream is opened. createWriteStream
+            // truncates on open, so a shared path would destroy stdin or the
+            // other stream's output.
+            const allPaths = [
+                ...(stdinAbs !== null ? [{ label: "stdin_file", abs: stdinAbs }] : []),
+                ...outPaths,
+            ];
+            const seen = new Map();
+            for (const item of allPaths) {
+                const keys = [];
+                const real = resolveRealPath(item.abs);
+                const normalized = real ?? path.resolve(item.abs);
+                keys.push(`path:${process.platform === "win32" ? normalized.toLowerCase() : normalized}`);
+                try {
+                    const stat = fs.statSync(item.abs);
+                    // inode identity catches hard links, which realpath alone
+                    // cannot distinguish from separate files.
+                    if (stat.isFile() && stat.ino !== 0) keys.push(`inode:${stat.dev}:${stat.ino}`);
+                } catch { /* a not-yet-created output is checked by its path */ }
+                const duplicate = keys.find((key) => seen.has(key));
+                if (duplicate) {
+                    return reply({
+                        error: "duplicate-path",
+                        path: item.abs,
+                        hint: `${seen.get(duplicate)} and ${item.label} resolve to the same file; use distinct paths`,
+                    });
+                }
+                for (const key of keys) seen.set(key, item.label);
+            }
+
+            const source = { type: "tool", messageID: context.messageID, id: context.id };
+
+            // Same gating as the built-in shell tool: check external
+            // directories first, then the shell action. The base `allow *`
+            // policy means this only prompts when the user configured a rule.
+            const realBaseDir = resolveRealPath(baseDir);
+            // A path-shaped argv[0] names an executable the command touches,
+            // so it takes part in the same external_directory check as cwd and
+            // the file paths. Bare names resolve to system locations, which
+            // the built-in shell tool does not check either. If its real path
+            // cannot be verified, force the check rather than trusting it.
+            const exeReal = res.via === "explicit path" ? resolveRealPath(spawnExe) : undefined;
+            const uncheckedExe = res.via === "explicit path" && exeReal === null ? spawnExe : null;
+            const external = [
+                cwd,
+                ...(exeReal ? [exeReal] : []),
+                ...allPaths.map((i) => i.abs),
+            ].filter((p) => !realBaseDir || !isUnder(realBaseDir, p));
+            if (external.length > 0 || uncheckedExe !== null) {
+                await ctx.permission.assert({
+                    sessionID: context.sessionID,
+                    agent: context.agent,
+                    source,
+                    action: "external_directory",
+                    resources: ["*"],
+                    save: [],
+                    metadata: {
+                        paths: [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])],
+                    },
+                });
+            }
+
+            // Build the resource from the user's argv, not from the resolved
+            // executable: rules such as `playwright-cli *` must still match.
+            // Rejections surface as Tool.Error; let them propagate. Everything
+            // below this point has filesystem side effects.
+            const commandLine = renderCommandLine(argv);
+            await ctx.permission.assert({
+                sessionID: context.sessionID,
+                agent: context.agent,
+                source,
+                action: "shell",
+                resources: [commandLine],
+                // Save only the exact command line, and never when it contains
+                // wildcard characters that would broaden the saved pattern.
+                save: /[*?]/.test(commandLine) ? [] : [commandLine],
+                metadata: { argv: [...argv], resolved: res.via ?? "explicit path", exe: spawnExe },
+            });
+
+            const outFiles = [];
+            for (const o of outPaths) {
+                try {
+                    fs.mkdirSync(path.dirname(o.abs), { recursive: true });
+                    outFiles.push({ label: o.label, abs: o.abs, stream: fs.createWriteStream(o.abs) });
+                } catch (e) {
+                    for (const x of outFiles) x.stream.destroy();
+                    return reply({ error: `invalid-${o.label}-file`, path: o.abs, code: e.code ?? "unknown" });
+                }
+            }
+            const streamErrors = [];
+            for (const o of outFiles) {
+                o.stream.on("error", (e) => {
+                    streamErrors.push(`${o.label}_file: ${e.message}`);
+                    o.stream.destroy();
+                });
+            }
+
+            const timeoutMs = normalizeTimeoutMs(input?.timeout_ms);
+            const spawnArgs = [...res.args, ...argv.slice(1)];
+
+            let child;
+            try {
+                child = spawnProcess(spawnExe, spawnArgs, { cwd, shell: false, windowsHide: true });
+            } catch (e) {
+                for (const o of outFiles) o.stream.destroy();
+                return reply({ error: "spawn-failed", command: argv[0], code: e.code ?? "unknown", message: e.message });
+            }
+
+            return await new Promise((resolveOnce) => {
+                const outState = { chunks: [], total: 0, buffered: 0 };
+                const errState = { chunks: [], total: 0, buffered: 0 };
+                let timedOut = false;
+                let aborted = false;
+                let settled = false;
+                const started = Date.now();
+                const stdoutWriter = outFiles.find((o) => o.label === "stdout") ?? null;
+                const stderrWriter = outFiles.find((o) => o.label === "stderr") ?? null;
+
+                // Inline buffering keeps the first INLINE_LIMIT bytes of each
+                // stream. Byte totals keep counting everything, and the file
+                // writers receive every chunk. Ignoring backpressure would
+                // queue unbounded data in memory for large outputs, so pause
+                // the child stream until the file stream drains.
+                const attach = (childStream, state, writer) => {
+                    let paused = false;
+                    const resume = () => {
+                        if (!paused) return;
+                        paused = false;
+                        childStream.resume();
+                    };
+                    if (writer) {
+                        // A writer that drains, errors or closes while the child
+                        // stream is paused must release it, or 'close' never
+                        // fires because the child stream never reaches 'end'.
+                        // Listen for the life of the stream: pause/resume can
+                        // happen many times, so removing these after the first
+                        // resume would leave later pauses unprotected.
+                        writer.stream.on("drain", resume);
+                        writer.stream.on("error", resume);
+                        writer.stream.on("close", resume);
+                    }
+                    childStream.on("data", (raw) => {
+                        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+                        state.total += chunk.length;
+                        if (state.buffered < INLINE_LIMIT) {
+                            const take = Math.min(chunk.length, INLINE_LIMIT - state.buffered);
+                            state.chunks.push(chunk.subarray(0, take));
+                            state.buffered += take;
+                        }
+                        if (writer && !writer.stream.destroyed && writer.stream.writable) {
+                            const ok = writer.stream.write(chunk);
+                            if (!ok && !paused) {
+                                paused = true;
+                                childStream.pause();
+                            }
+                        }
+                    });
+                };
+                attach(child.stdout, outState, stdoutWriter);
+                attach(child.stderr, errState, stderrWriter);
+
+                child.stdin.on("error", () => { /* EPIPE when the child exits before consuming stdin: not fatal */ });
+                let stdinReader = null;
+                if (stdinAbs !== null) {
+                    stdinReader = fs.createReadStream(stdinAbs);
+                    // Without this listener a missing/unreadable file emits an
+                    // unhandled 'error' and crashes the server process.
+                    stdinReader.on("error", (e) => {
+                        streamErrors.push(`stdin_file: ${e.message}`);
+                        if (!child.stdin.destroyed) child.stdin.end();
+                    });
+                    stdinReader.pipe(child.stdin);
+                } else {
+                    child.stdin.end();
+                }
+
+                // One report shape for every response path, reused by the
+                // normal 'close' handler and the post-exit safety net below.
+                const closeFields = (code, signal) => ({
+                    command: commandLine,
+                    ...(res.via ? { resolved: res.via } : {}),
+                    cwd,
+                    exit: code ?? (signal ?? "unknown"),
+                    killed: timedOut ? "timeout" : aborted ? "session-stop" : "none",
+                    duration_ms: Date.now() - started,
+                    stdout_bytes: outState.total,
+                    stderr_bytes: errState.total,
+                    inline_truncated: outState.total > INLINE_LIMIT || errState.total > INLINE_LIMIT ? "yes" : "no",
+                    ...(stdinAbs !== null ? { stdin: stdinAbs } : {}),
+                    ...(stdoutWriter ? { stdout_file: stdoutWriter.abs } : {}),
+                    ...(stderrWriter ? { stderr_file: stderrWriter.abs } : {}),
+                });
+
+                const killChild = () => {
+                    try {
+                        child.kill("SIGKILL");
+                    } catch { /* already gone */ }
+                };
+                const timer = setTimeout(() => {
+                    timedOut = true;
+                    killChild();
+                }, timeoutMs);
+                const onAbort = () => {
+                    aborted = true;
+                    killChild();
+                };
+                if (context.signal) {
+                    if (context.signal.aborted) onAbort();
+                    else context.signal.addEventListener("abort", onAbort, { once: true });
+                }
+
+                let exitGrace = null;
+                const settle = (fields) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    clearTimeout(exitGrace);
+                    context.signal?.removeEventListener("abort", onAbort);
+                    // The child is gone: a paused stdin reader (the child never
+                    // consumed it) must not keep an fd/event-loop handle alive.
+                    stdinReader?.destroy();
+                    flushAndResolve(outFiles, () => {
+                        resolveOnce(renderReport(fields, {
+                            stdout: decodeInline(Buffer.concat(outState.chunks)),
+                            stderr: decodeInline(Buffer.concat(errState.chunks)),
+                            streamErrors,
+                        }));
+                    });
+                };
+
+                // 'exit' means the direct child is gone, but 'close' waits for
+                // stdio EOF. A grandchild that inherited those pipes (or a
+                // paused child stream) can keep them open indefinitely, so cap
+                // the wait and settle with the real exit information.
+                let exitCode = null;
+                let exitSignal = null;
+                child.once("exit", (code, signal) => {
+                    exitCode = code;
+                    exitSignal = signal;
+                    exitGrace = setTimeout(() => {
+                        if (settled) return;
+                        child.stdout?.destroy();
+                        child.stderr?.destroy();
+                        child.stdin?.destroy();
+                        settle(closeFields(exitCode, exitSignal));
+                    }, exitGraceMs);
+                    exitGrace.unref?.();
+                });
+
+                child.on("error", (e) => {
+                    for (const o of outFiles) o.stream.destroy();
+                    settle({
+                        error: "spawn-failed",
+                        command: argv[0],
+                        ...(res.via ? { resolved: res.via } : {}),
+                        code: e.code ?? "unknown",
+                        message: e.message,
+                        ...(e.code === "ENOENT" && spawnExe === "node"
+                            ? { hint: "node was not found on PATH; it is required to run this npm package's entry" }
+                            : {}),
+                    });
+                });
+
+                child.on("close", (code, signal) => {
+                    settle(closeFields(code, signal));
+                });
+            });
+        },
+    };
+}

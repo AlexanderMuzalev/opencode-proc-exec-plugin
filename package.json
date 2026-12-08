@@ -1,0 +1,26 @@
+{
+  "name": "opencode-proc-exec-plugin",
+  "version": "0.3.0",
+  "description": "OpenCode plugin adding proc_exec: launch processes with an argument array so quotes, $ and non-ASCII payloads never cross a shell boundary.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "tool.js",
+    "resolver.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.6"
+  },
+  "license": "0BSD"
+}
