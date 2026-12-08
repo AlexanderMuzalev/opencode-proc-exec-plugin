@@ -122,6 +122,14 @@ test("the output contract declares every field the tool can report", async () =>
     assert.ok("stream_errors" in OUTPUT.properties);
 });
 
+test("README documents every output contract field", () => {
+    const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const section = readme.split("### Report fields")[1].split("### Input")[0];
+    for (const key of Object.keys(OUTPUT.properties)) {
+        assert.ok(section.includes(`| \`${key}\` |`), `undocumented output field: ${key}`);
+    }
+});
+
 test("decodeInline caps at INLINE_LIMIT", () => {
     assert.equal(decodeInline(Buffer.from("hello")), "hello");
     assert.equal(decodeInline(Buffer.alloc(INLINE_LIMIT + 10, 0x61)).length, INLINE_LIMIT);

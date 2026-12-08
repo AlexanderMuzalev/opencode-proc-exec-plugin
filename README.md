@@ -21,6 +21,38 @@ description — callers know the format before their first invocation. Field
 values are escaped so an argument containing a newline cannot forge extra
 report lines.
 
+### Report fields
+
+A field appears only when it is relevant to that call. On success there is no
+`error` field; on a pre-spawn failure both stream sections are empty.
+
+| Field | When | Meaning |
+| --- | --- | --- |
+| `command` | Every call | The command line as written, rendered unambiguously — safe elements bare, others JSON-quoted, joined with spaces; newline-free. This is the permission resource. On resolution and spawn failures it is just `argv[0]`. |
+| `resolved` | When `argv[0]` resolved via npm or PATH | How it was resolved, e.g. `PATH`, `explicit path`, or `npm bin 'name' (pkg 1.2.3) -> /path/to/exe`. |
+| `cwd` | Success, and `invalid-cwd` failures | The resolved working directory (symlinks followed). For a failed `cwd` it is the path that was tried. |
+| `exit` | Success | Exit code as a number, or a signal name such as `SIGKILL` when the process was killed; `unknown` if neither is available. |
+| `killed` | Success | `none` for a normal exit, `timeout` when `timeout_ms` expired, `session-stop` when the session was stopped. Timeout and stop kill the whole process tree — see [Limits](#limits). |
+| `duration_ms` | Success | Wall-clock milliseconds from just after spawn until the report is built. |
+| `stdout_bytes` | Success | Total bytes produced on stdout, including anything past the inline cap or written only to `stdout_file`. |
+| `stderr_bytes` | Success | The same, for stderr. |
+| `inline_truncated` | Success | `yes` if either stream exceeded 32 KiB, so at least one inline copy is cut short; `no` otherwise. |
+| `stdin` | When `stdin_file` was supplied | Absolute path of the file whose raw bytes became the process's stdin. |
+| `stdout_file` | When `stdout_file` was supplied | Absolute path of the byte-exact stdout capture. |
+| `stderr_file` | When `stderr_file` was supplied | Absolute path of the byte-exact stderr capture. |
+| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, or `spawn-failed`. |
+| `hint` | Most failures | An actionable explanation of the failure. |
+| `path` | File validation failures | The offending input or output path, resolved where possible. |
+| `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
+| `message` | Spawn failure | The error message from `spawn`. |
+| `stream_errors` | When an output file writer fails | Semicolon-joined file errors, e.g. `stdout_file: ENOSPC`. The process may still have succeeded — check `exit` as well. |
+
+After the fields, `--- stdout ---` and `--- stderr ---` hold the first 32 KiB of
+each stream decoded as UTF-8; an empty stream is shown as `(empty)`. CR/LF in
+field **values** are escaped as `\r`/`\n`, so a value cannot forge extra lines.
+
+### Input
+
 | Input | Contract |
 | --- | --- |
 | `argv` | Command name or executable path, then arguments, one element per argument. Elements pass through verbatim: no quoting, expansion or globbing. A **relative** `argv[0]` (e.g. `./bin/tool`) is resolved against `cwd`, not the server's working directory. |
