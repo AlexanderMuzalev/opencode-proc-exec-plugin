@@ -115,18 +115,29 @@ suite (`test/`) runs with plain `node --test` and no install step. It covers
 name resolution (including version precedence, PATH extensions and quoted
 entries), report escaping, stream flushing, permission gating, path aliasing and
 end-to-end process launches (stdout/stderr, stdin files, truncation, timeout,
-abort, grandchildren and error paths). `createTool` takes an optional
-`{ spawn, exitGraceMs }` third argument so the post-exit safety net can be
-driven deterministically without relying on OS pipe-inheritance behaviour.
+abort, grandchildren, process-tree kills and error paths). `createTool` takes
+an optional `{ spawn, exitGraceMs, killTree }` third argument so the post-exit
+safety net and the tree-kill paths can be driven deterministically without
+relying on OS pipe-inheritance behaviour. `killTree` is also exported with
+`{ platform, spawn, kill }` seams so both the POSIX and Windows branches are
+testable on any host; the POSIX branch still needs a Linux/macOS runner for a
+real end-to-end check.
 
 ## Limits
 
-- Only the direct child is killed on timeout/stop; grandchildren it spawned are
-  not tracked. A grandchild that inherited the stdio pipes can keep them open
-  after the direct child exits, so the tool waits at most 2 s after `'exit'`
-  (bounding the wait for `'close'`) before tearing down the pipes and returning
-  the real exit code/signal. Output produced by such a grandchild after that
-  point is not captured.
+- On timeout/stop the tool kills the **whole process tree**: POSIX process
+  groups (`detached: true` + `kill(-pid, SIGKILL)`) and, on Windows,
+  `taskkill /T /F /PID` (best-effort — it is an external binary and walks the
+  parent-PID chain). Processes that escape the group/job (`setsid()`, a job
+  breakaway, or a reparented orphan) are not killed. **Normal completion does
+  not kill descendants**, so a process the child deliberately left running is
+  preserved. Any descendant still holding the stdio pipes open — including
+  after a normal exit — is bounded by the 2 s exit grace: the tool tears down
+  the pipes after `'exit'` and returns the real exit code/signal. Output
+  produced after that point is not captured.
+- `detached: true` on POSIX calls `setsid()`, so the child has no controlling
+  terminal. Tools that read `/dev/tty` are affected (they already have piped
+  stdio here).
 - Output files pointing at directories are rejected before the process is
   launched; `stdin_file`, `stdout_file` and `stderr_file` must all name distinct
   files.

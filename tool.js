@@ -83,8 +83,8 @@ const INPUT = {
             type: "number",
             minimum: 1,
             description:
-                "Kill the process after this many milliseconds. Default 120000. Session stop also " +
-                "kills it.",
+                "Kill the process tree after this many milliseconds. Default 120000. Session stop " +
+                "also kills it; on Windows descendants are killed best-effort via taskkill.",
         },
     },
     required: ["argv"],
@@ -243,12 +243,59 @@ export function flushAndResolve(outFiles, done, graceMs = FLUSH_GRACE_MS) {
     }
 }
 
+// Kill the whole process tree on timeout/stop. On POSIX the child is spawned
+// with `detached: true`, so it leads its own process group and kill(-pid, ...)
+// reaches every descendant. Node has no Job Object API on Windows and rejects
+// negative pids there, so descendants are swept with `taskkill /T` instead.
+// That is best-effort: it is an external binary and walks the parent-PID
+// chain, so escaped or reparented processes survive. The direct child is
+// always killed with child.kill("SIGKILL") so the report keeps exit=SIGKILL
+// (taskkill /F would report OS exit code 1 instead).
+// `options` is a test seam for the platform and the two OS entry points.
+export function killTree(child, options = {}) {
+    const platform = options.platform ?? process.platform;
+    const spawnKill = options.spawn ?? spawn;
+    const kill = options.kill ?? process.kill;
+    const directKill = () => {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    };
+    const pid = child?.pid;
+    if (!Number.isInteger(pid) || pid <= 0) {
+        // Children injected through the test seam have no pid.
+        directKill();
+        return;
+    }
+    if (platform !== "win32") {
+        // An empty group's pgid may have been reused; never signal a stranger.
+        if (child.exitCode == null && child.signalCode == null) {
+            try { kill(-pid, "SIGKILL"); } catch { /* fall through */ }
+        }
+        // Belt and braces: a child that escaped its own group is still killed.
+        directKill();
+        return;
+    }
+    // /T needs the root alive while it enumerates, so start taskkill before
+    // the direct kill. Any failure here is ignored: the direct kill below is
+    // guaranteed and the exit grace still bounds lingering stdio.
+    try {
+        const killer = spawnKill("taskkill", ["/T", "/F", "/PID", String(pid)], {
+            stdio: "ignore",
+            windowsHide: true,
+            shell: false,
+        });
+        killer.on("error", () => { /* taskkill unavailable: best-effort */ });
+    } catch { /* best-effort only */ }
+    directKill();
+}
+
 // `options` is an internal test seam: it lets the suite inject a child-process
-// stand-in and a short exit grace so the post-exit safety net can be driven
-// deterministically. In production the real spawn and EXIT_GRACE_MS are used.
+// stand-in, a short exit grace and a tree-kill spy so the post-exit safety net
+// can be driven deterministically. In production the real spawn, killTree and
+// EXIT_GRACE_MS are used.
 export function createTool(ctx, getShimMap, options = {}) {
     const spawnProcess = options.spawn ?? spawn;
     const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
+    const killTreeProcess = options.killTree ?? killTree;
     return {
         name: "proc_exec",
         description: DESCRIPTION,
@@ -432,7 +479,15 @@ export function createTool(ctx, getShimMap, options = {}) {
 
             let child;
             try {
-                child = spawnProcess(spawnExe, spawnArgs, { cwd, shell: false, windowsHide: true });
+                child = spawnProcess(spawnExe, spawnArgs, {
+                    cwd,
+                    shell: false,
+                    windowsHide: true,
+                    // A dedicated process group on POSIX: kill(-pid, SIGKILL)
+                    // then reaches descendants too. Windows has no equivalent
+                    // in Node; killTree() uses taskkill /T there instead.
+                    detached: process.platform !== "win32",
+                });
             } catch (e) {
                 for (const o of outFiles) o.stream.destroy();
                 return reply({ error: "spawn-failed", command: argv[0], code: e.code ?? "unknown", message: e.message });
@@ -523,10 +578,11 @@ export function createTool(ctx, getShimMap, options = {}) {
                     ...(stderrWriter ? { stderr_file: stderrWriter.abs } : {}),
                 });
 
+                let treeKillStarted = false;
                 const killChild = () => {
-                    try {
-                        child.kill("SIGKILL");
-                    } catch { /* already gone */ }
+                    if (treeKillStarted) return;
+                    treeKillStarted = true;
+                    killTreeProcess(child);
                 };
                 const timer = setTimeout(() => {
                     timedOut = true;

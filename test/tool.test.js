@@ -14,6 +14,7 @@ import {
     decodeInline,
     escapeField,
     flushAndResolve,
+    killTree,
     normalizeTimeoutMs,
     renderCommandLine,
     renderReport,
@@ -788,4 +789,177 @@ test("an output file error after a pause/resume cycle still releases the child",
     assert.equal(r.metadata.exit, 0);
     assert.equal(child.killSignal, null, "the child was never killed");
     assert.match(r.metadata.stream_errors ?? "", /ENOSPC/);
+});
+
+// ---------------------------------------------------------------------------
+// Process-tree kills on timeout/stop
+// ---------------------------------------------------------------------------
+
+test("killTree signals the whole process group on POSIX", () => {
+    const calls = [];
+    const child = {
+        pid: 4321,
+        exitCode: null,
+        signalCode: null,
+        kill: (sig) => calls.push(["direct", sig]),
+    };
+    killTree(child, {
+        platform: "linux",
+        kill: (pid, sig) => calls.push(["group", pid, sig]),
+    });
+    assert.deepEqual(calls[0], ["group", -4321, "SIGKILL"]);
+    assert.deepEqual(calls[1], ["direct", "SIGKILL"], "the direct child is killed too");
+});
+
+test("killTree avoids a possibly-reused pgid once the child has exited", () => {
+    const calls = [];
+    const child = {
+        pid: 4321,
+        exitCode: 0,
+        signalCode: null,
+        kill: (sig) => calls.push(["direct", sig]),
+    };
+    killTree(child, {
+        platform: "linux",
+        kill: () => { throw new Error("must not signal a reused pgid"); },
+    });
+    assert.deepEqual(calls, [["direct", "SIGKILL"]]);
+});
+
+test("killTree starts taskkill /T before the direct child dies on Windows", () => {
+    const order = [];
+    const killer = new EventEmitter();
+    const child = { pid: 9999, kill: () => order.push("direct") };
+    killTree(child, {
+        platform: "win32",
+        spawn: (exe, args, opts) => {
+            order.push([exe, args, opts.shell, opts.windowsHide]);
+            return killer;
+        },
+    });
+    assert.deepEqual(order[0], ["taskkill", ["/T", "/F", "/PID", "9999"], false, true]);
+    assert.equal(order[1], "direct", "taskkill starts before the direct kill");
+    assert.equal(order.length, 2);
+});
+
+test("killTree falls back to the direct kill when a child has no pid", () => {
+    let sig = null;
+    killTree(
+        { kill: (s) => { sig = s; } },
+        { platform: "linux", kill: () => { throw new Error("unexpected group kill"); } },
+    );
+    assert.equal(sig, "SIGKILL");
+});
+
+test("spawn requests a dedicated process group on POSIX", async () => {
+    let opts = null;
+    const { tool, context } = harness({
+        toolOptions: {
+            exitGraceMs: 50,
+            spawn: (_exe, _args, o) => {
+                opts = o;
+                return fakeChild({ exitAfterMs: 5, code: 0 });
+            },
+        },
+    });
+    await tool.execute({ argv: nodeScript("0") }, context);
+    assert.equal(opts.detached, process.platform !== "win32");
+    assert.equal(opts.shell, false);
+    assert.equal(opts.windowsHide, true);
+});
+
+test("the process tree is killed only on timeout and session stop", async () => {
+    const treeKills = [];
+    const spy = (child) => {
+        treeKills.push(child.pid ?? "fake");
+        return killTree(child);
+    };
+
+    const normal = harness({ toolOptions: { killTree: spy } });
+    const r = await normal.tool.execute({ argv: nodeScript("process.stdout.write('ok')") }, normal.context);
+    assert.equal(r.metadata.killed, "none");
+    assert.equal(treeKills.length, 0, "normal completion leaves descendants running");
+
+    const timeout = harness({ toolOptions: { killTree: spy } });
+    const r2 = await timeout.tool.execute({
+        argv: nodeScript("setTimeout(() => {}, 10000)"),
+        timeout_ms: 200,
+    }, timeout.context);
+    assert.equal(r2.metadata.killed, "timeout");
+    assert.equal(treeKills.length, 1);
+
+    const ac = new AbortController();
+    const stop = harness({ toolOptions: { killTree: spy } });
+    stop.context.signal = ac.signal;
+    const promise = stop.tool.execute({ argv: nodeScript("setTimeout(() => {}, 10000)") }, stop.context);
+    setTimeout(() => ac.abort(), 100);
+    const r3 = await promise;
+    assert.equal(r3.metadata.killed, "session-stop");
+    assert.equal(treeKills.length, 2);
+});
+
+// The child writes its grandchild's PID to a marker file, then idles. Waiting
+// for a complete marker makes the integration tests independent of how long
+// the child takes to start under a loaded test runner.
+const descendantScript = (marker) => [
+    "const { spawn } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    `const g = spawn(${JSON.stringify(process.execPath)}, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });`,
+    `fs.writeFileSync(${JSON.stringify(marker)}, String(g.pid));`,
+    "setTimeout(() => {}, 30000);",
+].join(" ");
+
+const readGrandPid = (marker) => {
+    try {
+        const n = Number(fs.readFileSync(marker, "utf8").trim());
+        return Number.isInteger(n) && n > 0 ? n : null;
+    } catch { return null; }
+};
+
+const waitForMarker = async (marker) => {
+    for (let i = 0; i < 150; i++) {
+        const pid = readGrandPid(marker);
+        if (pid !== null) return pid;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return null;
+};
+
+const isAlive = (pid) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+const assertTreeKilled = async (t, trigger, onMarker) => {
+    const base = tmp();
+    const marker = path.join(base, "grandchild.pid");
+    let grandPid = null;
+    t.after(() => {
+        if (grandPid) { try { process.kill(grandPid, "SIGKILL"); } catch {} }
+    });
+    const { tool, context } = harness({ base });
+    const promise = trigger({ tool, context, marker });
+    grandPid = await waitForMarker(marker);
+    assert.notEqual(grandPid, null, "the child reported its grandchild");
+    onMarker?.();
+    const r = await promise;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(isAlive(grandPid), false, "the grandchild was killed with the tree");
+    return r;
+};
+
+test("timeout kills descendants, not just the direct child", async (t) => {
+    const r = await assertTreeKilled(t, ({ tool, context, marker }) =>
+        tool.execute({ argv: nodeScript(descendantScript(marker)), timeout_ms: 2000 }, context));
+    assert.equal(r.metadata.killed, "timeout");
+    assert.equal(r.metadata.exit, "SIGKILL");
+});
+
+test("session stop kills descendants, not just the direct child", async (t) => {
+    const ac = new AbortController();
+    const r = await assertTreeKilled(t, ({ tool, context, marker }) => {
+        context.signal = ac.signal;
+        return tool.execute({ argv: nodeScript(descendantScript(marker)), timeout_ms: 10_000 }, context);
+    }, () => ac.abort());
+    assert.equal(r.metadata.killed, "session-stop");
+    assert.equal(r.metadata.exit, "SIGKILL");
 });
