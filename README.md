@@ -40,7 +40,7 @@ A field appears only when it is relevant to that call. On success there is no
 | `stdin` | When `stdin_file` was supplied | Absolute path of the file whose raw bytes became the process's stdin. |
 | `stdout_file` | When `stdout_file` was supplied | Absolute path of the byte-exact stdout capture. |
 | `stderr_file` | When `stderr_file` was supplied | Absolute path of the byte-exact stderr capture. |
-| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, or `spawn-failed`. |
+| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, or `spawn-failed`. |
 | `hint` | Most failures | An actionable explanation of the failure. |
 | `path` | File validation failures | The offending input or output path, resolved where possible. |
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
@@ -59,7 +59,9 @@ field **values** are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | --- | --- |
 | `argv` | Command name or executable path, then arguments, one element per argument. Elements pass through verbatim: no quoting, expansion or globbing. A **relative** `argv[0]` (e.g. `./bin/tool`) is resolved against `cwd`, not the server's working directory. |
 | `cwd` | Working directory; relative paths resolve against the session directory; defaults to it. |
-| `stdin_file` | Raw bytes become the process's stdin — for payloads too large or too quote-dense for argv. |
+| `env` | Optional object of environment variable overrides merged onto the inherited environment. |
+| `stdin` | Inline UTF-8 text delivered to the process's stdin. Mutually exclusive with `stdin_file`. |
+| `stdin_file` | Raw bytes become the process's stdin — for payloads too large or binary for `stdin`/argv. |
 | `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The inline copy is truncated at 32 KiB per stream and decoded as UTF-8. |
 | `timeout_ms` | Kill the process after this long (default 120000). Stopping the session also kills it. |
 

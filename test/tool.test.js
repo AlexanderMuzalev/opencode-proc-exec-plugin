@@ -1029,3 +1029,35 @@ test("resolves and runs a project-local node_modules bin by bare name", async ()
     assert.match(r.metadata.resolved, /local npm bin/);
     assert.deepEqual(JSON.parse(r.output.stdout), ["$='ok'", "привет"]);
 });
+
+test("env overrides are merged into the child environment and validated", async () => {
+    const { tool, context } = harness();
+    const r = await tool.execute({
+        argv: nodeScript("process.stdout.write(process.env.PROC_EXEC_TEST_VAR ?? '')"),
+        env: { PROC_EXEC_TEST_VAR: "hello-env" },
+    }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.output.stdout, "hello-env");
+
+    assert.equal((await tool.execute({ argv: nodeScript("0"), env: "bad" }, context)).metadata.error, "invalid-env");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), env: { "A=B": "1" } }, context)).metadata.error, "invalid-env");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), env: { OK: 123 } }, context)).metadata.error, "invalid-env");
+});
+
+test("inline stdin delivers UTF-8 text and rejects conflict with stdin_file", async () => {
+    const base = tmp();
+    const inFile = path.join(base, "in.txt");
+    fs.writeFileSync(inFile, "from-file");
+    const { tool, context } = harness({ base });
+
+    const payload = '{"selector":"[data-label$=\\"привет\\"]"}\n';
+    const r = await tool.execute({
+        argv: nodeScript("const chunks = []; process.stdin.on('data', c => chunks.push(c)); process.stdin.on('end', () => process.stdout.write(Buffer.concat(chunks)));"),
+        stdin: payload,
+    }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.output.stdout, payload);
+
+    assert.equal((await tool.execute({ argv: nodeScript("0"), stdin: 42 }, context)).metadata.error, "invalid-stdin");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), stdin: "x", stdin_file: inFile }, context)).metadata.error, "conflicting-stdin");
+});

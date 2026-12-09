@@ -74,6 +74,18 @@ const INPUT = {
                 "Working directory for the process. Relative paths resolve against the session " +
                 "directory. Defaults to the session's directory.",
         },
+        env: {
+            type: "object",
+            additionalProperties: { type: "string" },
+            description:
+                "Environment variable overrides merged onto the inherited environment. " +
+                "Keys must be non-empty strings without '=' or NUL.",
+        },
+        stdin: {
+            type: "string",
+            description:
+                "Inline UTF-8 text delivered to the process's stdin. Mutually exclusive with stdin_file.",
+        },
         stdin_file: {
             type: "string",
             description:
@@ -282,6 +294,23 @@ export function normalizeTimeoutMs(value) {
     return Math.max(1, Math.min(Math.floor(value), MAX_TIMEOUT_MS));
 }
 
+function mergeEnv(overrides) {
+    if (!overrides) return undefined;
+    const merged = { ...process.env };
+    if (process.platform === "win32") {
+        const byUpper = new Map(Object.keys(merged).map((k) => [k.toUpperCase(), k]));
+        for (const [k, v] of Object.entries(overrides)) {
+            const existing = byUpper.get(k.toUpperCase());
+            if (existing && existing !== k) delete merged[existing];
+            merged[k] = v;
+            byUpper.set(k.toUpperCase(), k);
+        }
+    } else {
+        Object.assign(merged, overrides);
+    }
+    return merged;
+}
+
 // Ends the output streams, then calls done() once they are flushed. Each
 // stream contributes exactly one signal (finish or error): passing a callback
 // to .end() as well would double-count it, because end(cb) itself listens for
@@ -409,8 +438,39 @@ export function createTool(ctx, getShimMap, options = {}) {
                 ? resolveSpawnExe(cwd, res.exe)
                 : res.exe;
 
+            let envOverrides = null;
+            if (input?.env !== undefined) {
+                const rawEnv = input.env;
+                const isPlainObject = rawEnv !== null && typeof rawEnv === "object" && !Array.isArray(rawEnv);
+                if (!isPlainObject) {
+                    return reply({ error: "invalid-env", hint: "env must be an object mapping variable names to string values" });
+                }
+                for (const [k, v] of Object.entries(rawEnv)) {
+                    if (k === "" || k.includes("=") || k.includes("\0") || typeof v !== "string") {
+                        return reply({
+                            error: "invalid-env",
+                            hint: "env keys must be non-empty strings without '=' or NUL, and values must be strings",
+                        });
+                    }
+                }
+                envOverrides = rawEnv;
+            }
+
+            let inlineStdin = null;
+            if (input?.stdin !== undefined) {
+                if (typeof input.stdin !== "string") {
+                    return reply({ error: "invalid-stdin", hint: "stdin must be a string" });
+                }
+                inlineStdin = input.stdin;
+            }
+
+            const hasStdinFile = typeof input?.stdin_file === "string" && input.stdin_file !== "";
+            if (inlineStdin !== null && hasStdinFile) {
+                return reply({ error: "conflicting-stdin", hint: "specify either stdin or stdin_file, not both" });
+            }
+
             let stdinAbs = null;
-            if (typeof input?.stdin_file === "string" && input.stdin_file !== "") {
+            if (hasStdinFile) {
                 stdinAbs = resolveFileInput(baseDir, input.stdin_file);
                 try {
                     if (!fs.statSync(stdinAbs).isFile()) throw new Error("not a file");
@@ -554,10 +614,13 @@ export function createTool(ctx, getShimMap, options = {}) {
             const timeoutMs = normalizeTimeoutMs(input?.timeout_ms);
             const spawnArgs = [...res.args, ...argv.slice(1)];
 
+            const spawnEnv = mergeEnv(envOverrides);
+
             let child;
             try {
                 child = spawnProcess(spawnExe, spawnArgs, {
                     cwd,
+                    ...(spawnEnv ? { env: spawnEnv } : {}),
                     shell: false,
                     windowsHide: true,
                     // A dedicated process group on POSIX: kill(-pid, SIGKILL)
@@ -634,6 +697,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                         if (!child.stdin.destroyed) child.stdin.end();
                     });
                     stdinReader.pipe(child.stdin);
+                } else if (inlineStdin !== null) {
+                    child.stdin.end(inlineStdin, "utf8");
                 } else {
                     child.stdin.end();
                 }
