@@ -32,6 +32,7 @@ after(() => {
 test("setup registers proc_exec through ctx.tool.transform", async () => {
     const base = tmp();
     const added = [];
+    let disposed = false;
     const ctx = {
         options: { npmPrefix: path.join(base, "npm-prefix") },
         location: { directory: base },
@@ -40,12 +41,12 @@ test("setup registers proc_exec through ctx.tool.transform", async () => {
         tool: {
             transform: async (cb) => {
                 cb({ add: (tool) => added.push(tool) });
-                return { dispose: async () => {} };
+                return { dispose: async () => { disposed = true; } };
             },
         },
     };
 
-    await plugin.setup(ctx);
+    const cleanup = await plugin.setup(ctx);
     assert.equal(plugin.id, "proc-exec");
     assert.equal(added.length, 1);
     const tool = added[0];
@@ -55,6 +56,9 @@ test("setup registers proc_exec through ctx.tool.transform", async () => {
     assert.equal(tool.input.additionalProperties, false);
     assert.equal(typeof tool.execute, "function");
     assert.match(tool.description, /No shell parses the arguments/);
+    assert.equal(typeof cleanup, "function");
+    await cleanup();
+    assert.equal(disposed, true);
 });
 
 test("the registered tool actually runs a process", async () => {

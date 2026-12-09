@@ -1061,3 +1061,19 @@ test("inline stdin delivers UTF-8 text and rejects conflict with stdin_file", as
     assert.equal((await tool.execute({ argv: nodeScript("0"), stdin: 42 }, context)).metadata.error, "invalid-stdin");
     assert.equal((await tool.execute({ argv: nodeScript("0"), stdin: "x", stdin_file: inFile }, context)).metadata.error, "conflicting-stdin");
 });
+
+test("streams best-effort progress updates when context.progress is provided", async () => {
+    const { tool, context } = harness();
+    const updates = [];
+    context.progress = async (update) => {
+        updates.push(update);
+        if (updates.length === 1) throw new Error("transient ui error");
+    };
+    const r = await tool.execute({
+        argv: nodeScript("process.stdout.write('part1'); setTimeout(() => process.stdout.write('part2'), 300);"),
+    }, context);
+    assert.equal(r.metadata.exit, 0);
+    assert.equal(r.output.stdout, "part1part2");
+    assert.ok(updates.length >= 1, "at least one progress update was emitted");
+    assert.equal(updates[0].stdout, "part1");
+});

@@ -19,6 +19,7 @@ export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 export const FLUSH_GRACE_MS = 5_000; // safety net so a stuck output file never hangs the tool
 export const EXIT_GRACE_MS = 2_000; // cap the wait for stdio EOF once the direct child has exited
+export const PROGRESS_INTERVAL_MS = 250; // throttle live progress updates to the host UI
 
 const DESCRIPTION = [
     "Launches a process with an argument array. No shell parses the arguments.",
@@ -642,6 +643,36 @@ export function createTool(ctx, getShimMap, options = {}) {
                 const started = Date.now();
                 const stdoutWriter = outFiles.find((o) => o.label === "stdout") ?? null;
                 const stderrWriter = outFiles.find((o) => o.label === "stderr") ?? null;
+                const reportProgress = typeof context.progress === "function" ? context.progress : null;
+                let progressTimer = null;
+                let lastProgressAt = 0;
+                const emitProgress = () => {
+                    if (!reportProgress || settled) return;
+                    lastProgressAt = Date.now();
+                    try {
+                        Promise.resolve(reportProgress({
+                            command: commandLine,
+                            cwd,
+                            stdout_bytes: outState.total,
+                            stderr_bytes: errState.total,
+                            stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
+                            stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
+                        })).catch(() => { /* progress reporting is best-effort */ });
+                    } catch { /* progress reporting is best-effort */ }
+                };
+                const scheduleProgress = () => {
+                    if (!reportProgress || settled || progressTimer) return;
+                    const wait = Math.max(0, PROGRESS_INTERVAL_MS - (Date.now() - lastProgressAt));
+                    if (wait === 0) {
+                        emitProgress();
+                    } else {
+                        progressTimer = setTimeout(() => {
+                            progressTimer = null;
+                            emitProgress();
+                        }, wait);
+                        progressTimer.unref?.();
+                    }
+                };
 
                 // Inline buffering keeps the first INLINE_LIMIT bytes of each
                 // stream. Byte totals keep counting everything, and the file
@@ -681,6 +712,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                                 childStream.pause();
                             }
                         }
+                        scheduleProgress();
                     });
                 };
                 attach(child.stdout, outState, stdoutWriter);
@@ -745,6 +777,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                     settled = true;
                     clearTimeout(timer);
                     clearTimeout(exitGrace);
+                    clearTimeout(progressTimer);
+                    progressTimer = null;
                     context.signal?.removeEventListener("abort", onAbort);
                     // The child is gone: a paused stdin reader (the child never
                     // consumed it) must not keep an fd/event-loop handle alive.

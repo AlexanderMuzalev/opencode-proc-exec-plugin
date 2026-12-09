@@ -12,8 +12,9 @@ export default Plugin.define({
         // Rebuilt on every call: a fresh global npm install is picked up
         // immediately, with no config save or restart required.
         const getShimMap = () => buildShimMap(prefix);
-        await ctx.tool.transform((editor) => {
+        const registration = await ctx.tool.transform((editor) => {
             editor.add(createTool(ctx, getShimMap));
         });
+        return () => registration?.dispose?.();
     },
 });
