@@ -120,6 +120,17 @@ function collect(pkgDir, dirName, out) {
     }
 }
 
+function isDirEntry(parent, ent) {
+    if (ent.name.startsWith(".")) return false;
+    if (ent.isDirectory()) return true;
+    if (!ent.isSymbolicLink()) return false;
+    try {
+        return fs.statSync(path.join(parent, ent.name)).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
 // Returns { bins: Map<name, {exe, args, version, pkg}>, shims: Map<name, path> }.
 export function buildShimMap(prefix) {
     const out = { bins: new Map(), shims: new Map() };
@@ -132,23 +143,63 @@ export function buildShimMap(prefix) {
         return out;
     }
     for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+        if (!isDirEntry(nm, ent)) continue;
         if (ent.name.startsWith("@")) {
+            const scopeDir = path.join(nm, ent.name);
             let scoped;
             try {
-                scoped = fs.readdirSync(path.join(nm, ent.name), { withFileTypes: true });
+                scoped = fs.readdirSync(scopeDir, { withFileTypes: true });
             } catch {
                 continue;
             }
             for (const s of scoped) {
-                if (!s.isDirectory() || s.name.startsWith(".")) continue;
-                collect(path.join(nm, ent.name, s.name), s.name, out);
+                if (!isDirEntry(scopeDir, s)) continue;
+                collect(path.join(scopeDir, s.name), s.name, out);
             }
         } else {
             collect(path.join(nm, ent.name), ent.name, out);
         }
     }
     return out;
+}
+
+function hasLocalBinEntry(binDir, name) {
+    const candidates = WIN
+        ? [name, `${name}.cmd`, `${name}.exe`, `${name}.ps1`, `${name}.bat`]
+        : [name];
+    return candidates.some((c) => fs.existsSync(path.join(binDir, c)));
+}
+
+// Look up a single bare command name in local node_modules walking up from cwd.
+// Uses node_modules/.bin as a fast presence filter when present so large
+// projects do not parse every package.json on unrelated commands.
+export function findLocalNpmBin(name, cwd) {
+    if (typeof cwd !== "string" || cwd === "") return null;
+    let dir = path.resolve(cwd);
+    while (true) {
+        const nm = path.join(dir, "node_modules");
+        if (fs.existsSync(nm)) {
+            const binDir = path.join(nm, ".bin");
+            const binDirExists = fs.existsSync(binDir);
+            if (!binDirExists || hasLocalBinEntry(binDir, name)) {
+                // Fast path: package directory matches the bin name directly.
+                const directDir = path.join(nm, name);
+                if (fs.existsSync(path.join(directDir, "package.json"))) {
+                    const directOut = { bins: new Map(), shims: new Map() };
+                    collect(directDir, name, directOut);
+                    if (directOut.bins.has(name)) return { hit: directOut.bins.get(name) };
+                    if (directOut.shims.has(name)) return { shim: directOut.shims.get(name) };
+                }
+                const layer = buildShimMap(dir);
+                if (layer.bins.has(name)) return { hit: layer.bins.get(name) };
+                if (layer.shims.has(name)) return { shim: layer.shims.get(name) };
+            }
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+    }
+    return null;
 }
 
 // Windows PATH entries are sometimes wrapped in quotes, which otherwise end
@@ -201,9 +252,26 @@ export function findOnPath(name) {
     return { shim };
 }
 
-// Resolves argv[0] to a spawn target. Returns { exe, args, via? } on success
-// or { error, hint? } on failure; the caller turns a failure into a reply.
-export function resolveCommand(name, map) {
+function formatBinHit(name, hit, scopeLabel) {
+    // Pin node to a real executable when possible; leave it bare so the
+    // ENOENT hint still fires when node is missing from PATH entirely.
+    let exe = hit.exe;
+    if (exe === "node") {
+        const found = findOnPath("node");
+        if (found.exe) exe = found.exe;
+    }
+    const args = [...hit.args];
+    return {
+        exe,
+        args,
+        via: `${scopeLabel} '${name}' (${hit.pkg} ${hit.version}) -> ${exe}${args.length ? " " + args.join(" ") : ""}`,
+    };
+}
+
+// Resolves argv[0] to a spawn target. `mapOrGetter` may be a prebuilt map or a
+// lazy `() => map` factory (only called for bare command names). Returns
+// { exe, args, via? } on success or { error, hint? } on failure.
+export function resolveCommand(name, mapOrGetter, options = {}) {
     if (typeof name !== "string" || name.trim() === "") {
         return { error: "empty-command", hint: "argv[0] must be a non-empty command name or path" };
     }
@@ -219,22 +287,19 @@ export function resolveCommand(name, map) {
         }
         return { exe: name, args: [], via: "explicit path" };
     }
-    const hit = map.bins.get(name);
-    if (hit) {
-        // Pin node to a real executable when possible; leave it bare so the
-        // ENOENT hint still fires when node is missing from PATH entirely.
-        let exe = hit.exe;
-        if (exe === "node") {
-            const found = findOnPath("node");
-            if (found.exe) exe = found.exe;
-        }
-        const args = [...hit.args];
+    // 1. Project-local node_modules (walking up from cwd).
+    const local = findLocalNpmBin(name, options.cwd);
+    if (local?.hit) return formatBinHit(name, local.hit, "local npm bin");
+    if (local?.shim) {
         return {
-            exe,
-            args,
-            via: `npm bin '${name}' (${hit.pkg} ${hit.version}) -> ${exe}${args.length ? " " + args.join(" ") : ""}`,
+            error: "shell-shim",
+            hint: `the local npm package bin '${name}' points at the shell script ${local.shim}, which cannot be launched without a shell`,
         };
     }
+    // 2. Global npm prefix (evaluated lazily so explicit paths skip scanning).
+    const map = typeof mapOrGetter === "function" ? mapOrGetter() : mapOrGetter;
+    const hit = map.bins.get(name);
+    if (hit) return formatBinHit(name, hit, "npm bin");
     const shimTarget = map.shims.get(name);
     if (shimTarget) {
         return {
@@ -252,8 +317,17 @@ export function resolveCommand(name, map) {
             hint: `'${name}' names a shell script and cannot be launched without a shell; pass the real executable, or run the script through its interpreter (e.g. powershell -NoProfile -File <script>)`,
         };
     }
+    // 3. Real executables on PATH.
     const onPath = findOnPath(name);
     if (onPath.exe) return { exe: onPath.exe, args: [], via: "PATH" };
+    // 4. Packages bundled alongside the node executable (e.g. npm/npx on Windows
+    //    live under <nodejs-dir>/node_modules/npm rather than %APPDATA%\npm).
+    const nodeOnPath = findOnPath("node");
+    if (nodeOnPath.exe) {
+        const bundled = buildShimMap(path.dirname(nodeOnPath.exe));
+        const bundledHit = bundled.bins.get(name);
+        if (bundledHit) return formatBinHit(name, bundledHit, "npm bin");
+    }
     if (onPath.shim) {
         return {
             error: "shell-shim",
@@ -262,6 +336,6 @@ export function resolveCommand(name, map) {
     }
     return {
         error: "not-found",
-        hint: `no executable '${name}' on PATH and no npm package bin named '${name}' under the npm prefix; check the name, or pass a full path to an executable`,
+        hint: `no executable '${name}' on PATH and no npm package bin named '${name}' in local node_modules or under the npm prefix; check the name, or pass a full path to an executable`,
     };
 }

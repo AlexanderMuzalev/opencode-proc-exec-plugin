@@ -382,14 +382,6 @@ export function createTool(ctx, getShimMap, options = {}) {
             if (argv === null || argv.length === 0 || argv.some((a) => typeof a !== "string")) {
                 return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
             }
-            const res = resolveCommand(argv[0], getShimMap());
-            if (res.error) {
-                return reply({
-                    error: res.error,
-                    command: argv[0],
-                    ...(res.hint ? { hint: res.hint } : {}),
-                });
-            }
 
             const baseDir = await sessionDir(ctx, context);
             const cwdInput = typeof input?.cwd === "string" && input.cwd !== "" ? input.cwd : null;
@@ -402,6 +394,15 @@ export function createTool(ctx, getShimMap, options = {}) {
             cwd = resolveRealPath(cwd);
             if (!cwd) {
                 return reply({ error: "invalid-cwd", cwd: cwdInput ?? baseDir, hint: "cwd could not be resolved" });
+            }
+
+            const res = resolveCommand(argv[0], getShimMap, { cwd });
+            if (res.error) {
+                return reply({
+                    error: res.error,
+                    command: argv[0],
+                    ...(res.hint ? { hint: res.hint } : {}),
+                });
             }
 
             const spawnExe = res.via === "explicit path"

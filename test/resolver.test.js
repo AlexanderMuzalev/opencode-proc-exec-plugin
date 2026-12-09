@@ -6,6 +6,7 @@ import path from "node:path";
 import {
     buildShimMap,
     compareVersions,
+    findLocalNpmBin,
     findOnPath,
     npmPrefix,
     resolveCommand,
@@ -241,4 +242,103 @@ test("buildShimMap keeps bins and shims mutually exclusive", () => {
     const soloMap = buildShimMap(onlyShim);
     assert.equal(soloMap.shims.has("solo"), true);
     assert.equal(resolveCommand("solo", soloMap).error, "shell-shim");
+});
+
+test("buildShimMap follows symlinked packages (top-level and scoped)", () => {
+    const prefix = tmp();
+    const targetDir = tmp();
+    fs.writeFileSync(path.join(targetDir, "package.json"), JSON.stringify({
+        name: "linked-pkg",
+        version: "1.2.3",
+        bin: { "linked-cli": "bin.js" },
+    }));
+    const scopedTarget = tmp();
+    fs.writeFileSync(path.join(scopedTarget, "package.json"), JSON.stringify({
+        name: "@scope/linked-scoped",
+        version: "2.0.0",
+        bin: "cli.js",
+    }));
+
+    const nm = path.join(prefix, "node_modules");
+    fs.mkdirSync(path.join(nm, "@scope"), { recursive: true });
+    const linkType = WIN ? "junction" : "dir";
+    fs.symlinkSync(targetDir, path.join(nm, "linked-pkg"), linkType);
+    fs.symlinkSync(scopedTarget, path.join(nm, "@scope", "linked-scoped"), linkType);
+
+    const map = buildShimMap(prefix);
+    assert.equal(map.bins.get("linked-cli")?.pkg, "linked-pkg");
+    assert.equal(map.bins.get("linked-scoped")?.pkg, "@scope/linked-scoped");
+});
+
+test("resolveCommand checks local node_modules walking up from cwd before global", () => {
+    const workspace = tmp();
+    const nested = path.join(workspace, "packages", "app");
+    fs.mkdirSync(nested, { recursive: true });
+
+    const rootPkg = pkg(workspace, "local-cli", {
+        name: "local-cli",
+        version: "1.0.0",
+        bin: { "local-cli": "root.js" },
+    });
+    fs.mkdirSync(path.join(workspace, "node_modules", ".bin"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, "node_modules", ".bin", WIN ? "local-cli.cmd" : "local-cli"), "");
+
+    const globalMap = {
+        bins: new Map([["local-cli", { exe: "node", args: ["global.js"], version: "9.9.9", pkg: "local-cli" }]]),
+        shims: new Map(),
+    };
+    const hit = resolveCommand("local-cli", globalMap, { cwd: nested });
+    assert.match(hit.via, /local npm bin/);
+    assert.deepEqual(hit.args, [path.join(rootPkg, "root.js")]);
+
+    // A closer node_modules overrides an ancestor's bin.
+    const nestedPkg = pkg(nested, "local-cli", {
+        name: "local-cli",
+        version: "0.5.0",
+        bin: { "local-cli": "nested.js" },
+    });
+    const closer = resolveCommand("local-cli", globalMap, { cwd: nested });
+    assert.deepEqual(closer.args, [path.join(nestedPkg, "nested.js")]);
+});
+
+test("resolveCommand calls map factory lazily (skipped for explicit paths and local hits)", () => {
+    let calls = 0;
+    const getter = () => {
+        calls++;
+        return emptyMap();
+    };
+    resolveCommand("C:/tools/app.exe", getter);
+    assert.equal(calls, 0);
+
+    const workspace = tmp();
+    pkg(workspace, "fast-cli", { name: "fast-cli", version: "1.0.0", bin: { "fast-cli": "cli.js" } });
+    const hit = resolveCommand("fast-cli", getter, { cwd: workspace });
+    assert.match(hit.via, /local npm bin/);
+    assert.equal(calls, 0);
+
+    resolveCommand("not-in-local-xyz", getter, { cwd: workspace });
+    assert.equal(calls, 1);
+});
+
+test("resolveCommand resolves packages bundled alongside the node executable on PATH", (t) => {
+    const nodeDir = tmp();
+    const fakeNode = path.join(nodeDir, WIN ? "node.exe" : "node");
+    fs.writeFileSync(fakeNode, "x");
+    if (!WIN) fs.chmodSync(fakeNode, 0o755);
+    if (WIN) fs.writeFileSync(path.join(nodeDir, "fakepm.cmd"), "x");
+    const bundledPkg = pkg(nodeDir, "fakepm", {
+        name: "fakepm",
+        version: "10.0.0",
+        bin: { fakepm: "bin/fakepm-cli.js" },
+    });
+
+    const old = process.env.PATH;
+    process.env.PATH = nodeDir;
+    t.after(() => { process.env.PATH = old; });
+
+    const hit = resolveCommand("fakepm", emptyMap());
+    assert.equal(hit.error, undefined);
+    assert.equal(hit.exe, fakeNode);
+    assert.deepEqual(hit.args, [path.join(bundledPkg, "bin", "fakepm-cli.js")]);
+    assert.match(hit.via, /npm bin 'fakepm'/);
 });

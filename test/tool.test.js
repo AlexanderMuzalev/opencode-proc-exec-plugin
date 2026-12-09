@@ -1011,3 +1011,21 @@ test("session stop kills descendants, not just the direct child", async (t) => {
     assert.equal(r.metadata.killed, "session-stop");
     assert.equal(r.metadata.exit, "SIGKILL");
 });
+
+test("resolves and runs a project-local node_modules bin by bare name", async () => {
+    const base = tmp();
+    const pkgDir = path.join(base, "node_modules", "local-echo");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+        name: "local-echo",
+        version: "1.0.0",
+        bin: { "local-echo": "cli.js" },
+    }));
+    fs.writeFileSync(path.join(pkgDir, "cli.js"), "process.stdout.write(JSON.stringify(process.argv.slice(2)))");
+    const { tool, context } = harness({ base });
+    const r = await tool.execute({ argv: ["local-echo", "$='ok'", "привет"] }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.exit, 0);
+    assert.match(r.metadata.resolved, /local npm bin/);
+    assert.deepEqual(JSON.parse(r.output.stdout), ["$='ok'", "привет"]);
+});

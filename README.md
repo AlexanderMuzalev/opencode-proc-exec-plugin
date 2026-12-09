@@ -103,16 +103,21 @@ name or the real executable.
 
 Bare names are resolved in this order:
 
-1. **npm package bin** — mapped from the `bin` fields of packages under the
-   npm prefix (`%APPDATA%\npm` by default; override with the plugin option
-   `npmPrefix` in the config's object form). npm's Windows shim rule is
-   followed: an `.exe` bin target launches directly, any other target launches
-   through `node`. On POSIX, executable script targets keep their own shebang
-   and launch directly; non-executable files are ignored on PATH. On a name
-   collision the higher semver version wins (prereleases sort below releases),
-   and a launchable bin always wins over one whose target is a shell script.
-2. **PATH** — searched for a real executable (`.exe`/`.com` on Windows; the
+1. **Local `node_modules` bin** — searched upward from `cwd` (closer directories
+   win), using `node_modules/.bin` as a fast presence filter when present.
+2. **Global npm package bin** — mapped from the `bin` fields of packages under
+   the npm prefix (`%APPDATA%\npm` by default; override with the plugin option
+   `npmPrefix` in the config's object form), including symlinked packages. npm's
+   Windows shim rule is followed: an `.exe` bin target launches directly, any
+   other target launches through `node`. On POSIX, executable script targets
+   keep their own shebang and launch directly; non-executable files are ignored
+   on PATH. On a name collision the higher semver version wins (prereleases sort
+   below releases), and a launchable bin always wins over one whose target is a
+   shell script.
+3. **PATH** — searched for a real executable (`.exe`/`.com` on Windows; the
    executable bit is checked on POSIX).
+4. **Bundled Node `node_modules` bin** — packages installed alongside the `node`
+   executable on PATH (such as `npm` and `npx` on Windows).
 
 Bare names that already carry an extension (`node.exe`, `powershell.exe`,
 `tool.cmd`) are probed verbatim on PATH rather than having a second extension
