@@ -46,6 +46,8 @@ A field appears only when it is relevant to that call. On success there is no
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
 | `message` | Spawn failure | The error message from `spawn`. |
 | `stream_errors` | When an output file writer fails | Semicolon-joined file errors, e.g. `stdout_file: ENOSPC`. The process may still have succeeded — check `exit` as well. |
+| `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
+| `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 
 After the fields, `--- stdout ---` and `--- stderr ---` hold the first 32 KiB of
 each stream decoded as UTF-8; an empty stream is shown as `(empty)`. CR/LF in

@@ -137,6 +137,8 @@ export const OUTPUT = {
         code: { type: ["string", "number"], description: "OS or Node error code" },
         message: { type: "string", description: "Error message" },
         stream_errors: { type: "string", description: "Semicolon-joined file stream failures" },
+        stdout: { type: "string", description: "Inline UTF-8 stdout (truncated at 32 KiB)" },
+        stderr: { type: "string", description: "Inline UTF-8 stderr (truncated at 32 KiB)" },
     },
 };
 
@@ -161,7 +163,8 @@ export function renderReport(fields, streams) {
     }
     lines.push("--- stdout ---", streams.stdout === "" ? "(empty)" : streams.stdout);
     lines.push("--- stderr ---", streams.stderr === "" ? "(empty)" : streams.stderr);
-    return { content: lines.join("\n"), metadata, output: metadata };
+    const output = { ...metadata, stdout: streams.stdout, stderr: streams.stderr };
+    return { content: lines.join("\n"), metadata, output };
 }
 
 // Pre-spawn failures never ran a process; both streams are empty.
@@ -169,11 +172,34 @@ export function reply(fields) {
     return renderReport(fields, { stdout: "", stderr: "", streamErrors: [] });
 }
 
+// Trim an incomplete trailing UTF-8 multi-byte sequence when a buffer was cut
+// off at a byte boundary so truncated inline output does not end in U+FFFD.
+function trimIncompleteUtf8(buf) {
+    if (buf.length === 0) return buf;
+    let i = buf.length - 1;
+    let cont = 0;
+    while (i >= 0 && cont < 3 && (buf[i] & 0xc0) === 0x80) {
+        i--;
+        cont++;
+    }
+    if (i < 0) return buf;
+    const lead = buf[i];
+    let expected = 1;
+    if ((lead & 0x80) === 0) expected = 1;
+    else if ((lead & 0xe0) === 0xc0) expected = 2;
+    else if ((lead & 0xf0) === 0xe0) expected = 3;
+    else if ((lead & 0xf8) === 0xf0) expected = 4;
+    else return buf;
+    return buf.length - i < expected ? buf.subarray(0, i) : buf;
+}
+
 // First INLINE_LIMIT bytes of buf, UTF-8-decoded. The cap is defensive: the
 // stdout/stderr data handlers already stop buffering at INLINE_LIMIT. The
 // report's inline_truncated flag comes from the stream byte totals instead.
-export function decodeInline(buf) {
-    const head = buf.length > INLINE_LIMIT ? buf.subarray(0, INLINE_LIMIT) : buf;
+export function decodeInline(buf, truncated = false) {
+    const cut = buf.length > INLINE_LIMIT;
+    let head = cut ? buf.subarray(0, INLINE_LIMIT) : buf;
+    if (cut || truncated) head = trimIncompleteUtf8(head);
     return new TextDecoder("utf-8").decode(head);
 }
 
@@ -659,8 +685,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                     stdinReader?.destroy();
                     flushAndResolve(outFiles, () => {
                         resolveOnce(renderReport(fields, {
-                            stdout: decodeInline(Buffer.concat(outState.chunks)),
-                            stderr: decodeInline(Buffer.concat(errState.chunks)),
+                            stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
+                            stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
                             streamErrors,
                         }));
                     });

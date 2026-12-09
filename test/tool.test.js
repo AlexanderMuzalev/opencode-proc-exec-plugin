@@ -102,14 +102,14 @@ test("the output contract declares every field the tool can report", async () =>
     assert.match(tool.description, /Output contract: every call returns the same shape/);
 
     const success = await tool.execute({ argv: nodeScript("process.stdout.write('ok')") }, context);
-    assert.deepEqual(success.output, success.metadata);
-    for (const key of Object.keys(success.metadata)) {
+    assert.deepEqual(success.output, { ...success.metadata, stdout: "ok", stderr: "" });
+    for (const key of Object.keys(success.output)) {
         assert.ok(key in OUTPUT.properties, `undeclared output field: ${key}`);
     }
 
     const failure = await tool.execute({ argv: [] }, context);
-    assert.deepEqual(failure.output, failure.metadata);
-    for (const key of Object.keys(failure.metadata)) {
+    assert.deepEqual(failure.output, { ...failure.metadata, stdout: "", stderr: "" });
+    for (const key of Object.keys(failure.output)) {
         assert.ok(key in OUTPUT.properties, `undeclared output field: ${key}`);
     }
 
@@ -130,9 +130,21 @@ test("README documents every output contract field", () => {
     }
 });
 
-test("decodeInline caps at INLINE_LIMIT", () => {
+test("decodeInline caps at INLINE_LIMIT and avoids splitting UTF-8 sequences", () => {
     assert.equal(decodeInline(Buffer.from("hello")), "hello");
     assert.equal(decodeInline(Buffer.alloc(INLINE_LIMIT + 10, 0x61)).length, INLINE_LIMIT);
+    // A 2-byte Cyrillic character straddling the 32 KiB boundary is dropped cleanly
+    // rather than decoded as U+FFFD.
+    const prefix = Buffer.alloc(INLINE_LIMIT - 1, 0x61);
+    const cyrillic = Buffer.from("Д", "utf8"); // 2 bytes: 0xD0 0x94
+    const combined = Buffer.concat([prefix, cyrillic]);
+    const decoded = decodeInline(combined);
+    assert.equal(decoded.length, INLINE_LIMIT - 1);
+    assert.equal(decoded.includes("\uFFFD"), false);
+    // Also works when the caller already truncated to INLINE_LIMIT and passes truncated=true.
+    const preSliced = combined.subarray(0, INLINE_LIMIT);
+    assert.equal(decodeInline(preSliced, true).length, INLINE_LIMIT - 1);
+    assert.equal(decodeInline(preSliced, true).includes("\uFFFD"), false);
 });
 
 test("resolveFileInput resolves relative paths against the base directory", () => {
