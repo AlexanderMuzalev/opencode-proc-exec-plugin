@@ -55,7 +55,7 @@ test("setup registers proc_exec through ctx.tool.transform", async () => {
     assert.equal(tool.input.required.includes("argv"), true);
     assert.equal(tool.input.additionalProperties, false);
     assert.equal(typeof tool.execute, "function");
-    assert.match(tool.description, /No shell parses the arguments/);
+    assert.match(tool.description, /no shell parsing/);
     assert.equal(typeof cleanup, "function");
     await cleanup();
     assert.equal(disposed, true);

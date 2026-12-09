@@ -99,7 +99,7 @@ test("the output contract declares every field the tool can report", async () =>
     const { tool, context } = harness();
     assert.equal(tool.output, OUTPUT);
     assert.equal(OUTPUT.additionalProperties, false);
-    assert.match(tool.description, /Output contract: every call returns the same shape/);
+    assert.match(tool.description, /structured\n`output`/);
 
     const success = await tool.execute({ argv: nodeScript("process.stdout.write('ok')") }, context);
     assert.deepEqual(success.output, { ...success.metadata, stdout: "ok", stderr: "" });
