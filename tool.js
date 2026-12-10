@@ -1,9 +1,9 @@
 // proc-exec tool: launches processes with an argument array
-// (child_process.spawn, shell:false) so arguments carrying quotes, $, backticks,
-// JSON, CSS selectors, JavaScript or non-ASCII text reach the executable
-// verbatim. There is no shell boundary to corrupt them, and malformed input
-// fails at JSON parse time instead of surfacing later as a misleading
-// downstream error.
+// (child_process.spawn, shell:false) so every argv element — quotes,
+// backslashes, $, backticks, `;`, newlines, tabs, JSON, CSS selectors,
+// JavaScript, non-ASCII text — reaches the executable verbatim. There is no
+// shell boundary to corrupt them, and malformed input fails at JSON parse
+// time instead of surfacing later as a misleading downstream error.
 //
 // This module deliberately does not import @opencode/plugin so the tool logic
 // can be unit-tested with a plain context object. index.js is the thin plugin
@@ -24,23 +24,35 @@ export const PROGRESS_INTERVAL_MS = 250; // throttle live progress updates to th
 const DESCRIPTION = [
     "Launches a single process with an argument array (no shell parsing).",
     "",
-    "Prefer this over the shell tool whenever arguments contain quotes, $,",
-    "backticks, JSON, CSS selectors, inline JS, or non-ASCII text (e.g.",
-    "Cyrillic), or when you need byte-exact stdout_file/stderr_file capture.",
-    "Every argv element reaches the executable verbatim; supports env",
-    "overrides and inline stdin or stdin_file.",
+    "Launches a process with an argument array. No shell parses the arguments.",
     "",
-    "argv[0] may be an executable path, a local or global npm bin (including",
-    "npm/npx), or a real executable on PATH. Shell shims (.cmd/.bat/.ps1) are",
-    "not executed directly — run scripts through their interpreter instead.",
-    "There are no pipes, redirection, globs, or compound commands; use the",
-    "shell tool or a script file for those.",
+    "Prefer this over the shell tool whenever an argument is more than a plain",
+    "word. The shell forces you to quote, and quoting is where arguments get",
+    "corrupted: an unquoted `;` or newline splits the command, an embedded `\"`",
+    "or `$` silently rewrites it, and the failure surfaces later as a",
+    "misleading \"element not found\"-style error that reads like a wrong",
+    "selector. Here there is no shell between you and the executable: every",
+    "argv element arrives verbatim — quotes, backslashes, $, backticks, `;`,",
+    "newlines, tabs, JSON, CSS selectors, JavaScript, Cyrillic or other",
+    "non-ASCII text.",
     "",
-    "Launches assert the 'shell' permission (and 'external_directory' outside",
-    "the session dir). Returns `key=value` metadata lines plus `--- stdout ---`",
-    "and `--- stderr ---` (32 KiB inline cap; `*_file` is byte-exact), and",
-    "exposes the same fields (including `stdout`/`stderr`) in structured",
-    "`output`.",
+    "There are no pipes, redirection, globs or variable expansion: when you",
+    "need shell logic, write it to a script file and launch the script.",
+    "stdin_file sends a file's raw bytes to the process's stdin — for payloads",
+    "too large or too quote-dense for argv.",
+    "",
+    "argv[0] is a command name or a path. Bare npm commands (playwright-cli,",
+    "opencode, …) are resolved to their package entry automatically; real",
+    "executables are found on PATH; a name that resolves to nothing fails with",
+    "a clear error.",
+    "",
+    "The reply is one report: key=value fields (exit=, duration_ms=, …), then",
+    "--- stdout --- and --- stderr --- sections ((empty) marks a stream with",
+    "no bytes). The inline copy is cut at 32 KiB per stream; stdout_file/",
+    "stderr_file receive the full bytes. Launches assert the 'shell'",
+    "permission (and 'external_directory' for paths outside the session",
+    "directory); the permission resource is the command line rendered from",
+    "your argv.",
 ].join("\n");
 
 const INPUT = {

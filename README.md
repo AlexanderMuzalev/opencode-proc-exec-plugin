@@ -13,13 +13,11 @@ is a JSON string field, delivered intact to `child_process.spawn` with
 
 `proc_exec` — launches a process and returns `key=value` report lines plus
 `--- stdout ---` / `--- stderr ---` sections. Every response path uses this one
-shape. The same fields are returned as structured `Tool.Result.metadata` **and**
-`Tool.Result.output`, so a caller can read `exit` and friends without parsing
-text. The tool declares their complete set as an `output` JSON Schema (`OUTPUT`,
-exported from `tool.js`) on its tool definition, and repeats it in the tool
-description — callers know the format before their first invocation. Field
-values are escaped so an argument containing a newline cannot forge extra
-report lines.
+shape, and the tool description names it, so a caller knows the format before
+the first invocation. The same fields are returned as structured
+`Tool.Result.metadata`, so a caller can read `exit` and friends without
+parsing text. Field values are escaped so an argument containing a newline
+cannot forge extra report lines.
 
 ### Report fields
 

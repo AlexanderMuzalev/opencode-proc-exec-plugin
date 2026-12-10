@@ -276,6 +276,28 @@ test("arguments pass through verbatim (no shell interpretation)", async () => {
     assert.equal(r.content.includes(payload), true);
 });
 
+// The description guarantees the shell's own separators and whitespace —
+// newlines, tabs, `;`, leading and trailing spaces, a backslash — arrive in
+// an argv element untouched: exactly what a hand-quoted argument loses.
+// Round-trip them through a real child and compare the arrays.
+test("newlines, tabs, semicolons and spaces survive an argv round trip", async () => {
+    const { tool, context } = harness();
+    const tricky = [
+        "line1\nline2",
+        "crlf\r\nhere",
+        "tab\there",
+        " semi;colon",
+        "trailing space ",
+        "back\\slash",
+    ];
+    const r = await tool.execute({
+        argv: [...nodeScript("process.stdout.write(JSON.stringify(process.argv.slice(1)))"), ...tricky],
+    }, context);
+    assert.equal(r.metadata.exit, 0);
+    const stdout = r.content.split("--- stdout ---\n")[1].split("\n--- stderr ---")[0];
+    assert.deepEqual(JSON.parse(stdout), tricky);
+});
+
 test("inline output truncates while stdout_file/stderr_file stay byte-exact", async () => {
     const base = tmp();
     const { tool, context } = harness({ base });
