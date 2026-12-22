@@ -429,7 +429,7 @@ test("cancellation before or during permission checks prevents launch and preser
     }
 });
 
-test("permission resource uses the user's command line, not the resolved executable", async () => {
+test("shell approvals bind the requested npm command to the resolved launch and cwd", async () => {
     const base = tmp();
     const realExe = process.execPath;
     const map = {
@@ -441,10 +441,45 @@ test("permission resource uses the user's command line, not the resolved executa
     const shell = asserts.find((a) => a.action === "shell");
     assert.ok(shell);
     assert.equal(shell.resources[0], 'mytool "a b" "$x"');
-    assert.deepEqual(shell.save, ['mytool "a b" "$x"']);
+    assert.equal(shell.resources[1], renderCommandLine([realExe, "-e", "0", "a b", "$x"]));
+    assert.deepEqual(JSON.parse(shell.resources[2].slice("proc_exec ".length)), {
+        cwd: resolveRealPath(base), command: shell.resources[0], target: shell.resources[1],
+    });
+    assert.deepEqual(shell.save, shell.resources);
     assert.deepEqual(shell.metadata.argv, ["mytool", "a b", "$x"]);
     assert.equal(shell.metadata.exe, realExe);
     assert.match(shell.metadata.resolved, /npm bin/);
+
+    map.bins.get("mytool").args = ["-e", "1"];
+    await tool.execute({ argv: shell.metadata.argv }, context);
+    const changed = asserts.at(-1);
+    assert.equal(changed.resources[0], shell.resources[0]);
+    assert.notEqual(changed.resources[1], shell.resources[1]);
+    assert.notEqual(changed.resources[2], shell.resources[2]);
+});
+
+test("launch overrides require a fresh resource and never save or expose private inputs", async () => {
+    const { tool, context, asserts, base } = harness({
+        permission(request) {
+            if (request.action === "shell") throw new Error("stop before spawn");
+        },
+    });
+    fs.writeFileSync(path.join(base, "input"), "private-data");
+    const check = async (options) => {
+        await assert.rejects(tool.execute({ argv: nodeScript("0"), ...options }, context), /stop before spawn/);
+        return asserts.at(-1);
+    };
+    const plain = await check({});
+    assert.ok(plain.save.length);
+    for (const options of [
+        { cwd: "." }, { env: { TOKEN: "private-data" } }, { stdin: "private-data" },
+        { stdin_file: "input" }, { stdout_file: "out" }, { stderr_file: "err" },
+    ]) {
+        const request = await check(options);
+        assert.deepEqual(request.save, []);
+        assert.ok(request.resources.some((r) => !plain.save.includes(r)));
+        assert.doesNotMatch(JSON.stringify(request), /private-data/);
+    }
 });
 
 test("no saved pattern is proposed when the command line contains wildcards", async () => {
@@ -468,7 +503,11 @@ test("paths outside the session directory assert external_directory", async () =
     const { tool, context, asserts } = harness({ base });
     await tool.execute({ argv: nodeScript("0"), cwd: outside }, context);
     assert.equal(asserts[0].action, "external_directory");
-    assert.deepEqual(asserts[0].resources, ["*"]);
+    assert.deepEqual(asserts[0].resources, [
+        path.join(resolveRealPath(outside), "*"),
+        path.join(path.dirname(resolveRealPath(process.execPath)), "*"),
+    ]);
+    assert.deepEqual(asserts[0].save, []);
     assert.equal(asserts.at(-1).action, "shell");
 });
 
@@ -494,6 +533,39 @@ test("the current checkout is internal and another checkout of the same project 
     assert.equal(result.output.stdout, "inside checkout");
     assert.deepEqual(asserts.map(({ action }) => action), ["external_directory", "shell"]);
     assert.deepEqual(asserts[0].metadata.paths, [resolveRealPath(path.join(otherCheckout, "err.txt"))]);
+});
+
+test("nested worktrees and repositories require distinct directory permissions before launch", async () => {
+    const checkout = tmp();
+    const base = path.join(checkout, "session");
+    const worktree = path.join(checkout, "linked");
+    const repo = path.join(base, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(path.join(repo, ".git"));
+    fs.mkdirSync(worktree);
+    fs.writeFileSync(path.join(worktree, ".git"), "gitdir: ../.git/worktrees/linked");
+    const { tool, ctx, context, asserts } = harness({
+        base, permission() { throw new Error("blocked"); },
+    });
+    ctx.location.project = { id: "project", directory: checkout };
+    ctx.session.get = async () => ({ projectID: "project", location: { directory: base } });
+    await assert.rejects(tool.execute({
+        argv: ["node", "-v"], cwd: worktree,
+        stdout_file: "../linked/out", stderr_file: "repo/missing/err",
+    }, context), /blocked/);
+    assert.deepEqual(asserts.map((r) => r.action), ["external_directory"]);
+    assert.deepEqual(asserts[0].resources, [
+        path.join(resolveRealPath(worktree), "*"), path.join(resolveRealPath(repo), "missing", "*"),
+    ]);
+    assert.equal(asserts[0].metadata.paths.length, 3);
+    assert.equal(fs.existsSync(path.join(repo, "missing")), false);
+
+    // A session inside the linked worktree cannot inherit the outer checkout.
+    ctx.location.directory = worktree;
+    ctx.session.get = async () => ({ projectID: "project", location: { directory: worktree } });
+    await assert.rejects(tool.execute({ argv: ["node", "-v"], cwd: ".." }, context), /blocked/);
+    assert.equal(asserts.at(-1).action, "external_directory");
+    assert.deepEqual(asserts.at(-1).resources, [path.join(resolveRealPath(checkout), "*")]);
 });
 
 test("checkout permission requires matching local location and a non-root checkout", async () => {
@@ -1026,8 +1098,35 @@ test("killTree starts taskkill /T before the direct child dies on Windows", () =
         },
     });
     assert.deepEqual(order[0], ["taskkill", ["/T", "/F", "/PID", "9999"], false, true]);
-    assert.equal(order[1], "direct", "taskkill starts before the direct kill");
+    assert.equal(order.length, 1, "the root stays alive during enumeration");
+    killer.emit("exit", 1);
+    assert.equal(order[1], "direct");
     assert.equal(order.length, 2);
+});
+
+test("Windows skips exited roots and avoids a second kill after taskkill succeeds", () => {
+    const killer = new EventEmitter();
+    const child = { pid: 9999, kill: () => assert.fail("unexpected direct kill") };
+    killTree(child, { platform: "win32", spawn: () => killer });
+    child.exitCode = 1;
+    killer.emit("exit", 0);
+    let spawned = false;
+    killTree(child, { platform: "win32", spawn: () => { spawned = true; return killer; } });
+    assert.equal(spawned, false);
+});
+
+test("Windows taskkill errors and stalls trigger exactly one direct fallback", async () => {
+    for (const failure of ["error", "stall"]) {
+        const calls = [];
+        const killer = new EventEmitter();
+        killer.kill = () => calls.push("helper");
+        const child = { pid: 9999, kill: (signal) => calls.push(signal) };
+        killTree(child, { platform: "win32", spawn: () => killer });
+        if (failure === "error") killer.emit("error", new Error("unavailable"));
+        else await new Promise((resolve) => setTimeout(resolve, 1100));
+        killer.emit("exit", 1);
+        assert.deepEqual(calls, failure === "error" ? ["SIGKILL"] : ["SIGKILL", "helper"]);
+    }
 });
 
 test("killTree falls back to the direct kill when a child has no pid", () => {
@@ -1134,6 +1233,8 @@ const assertTreeKilled = async (t, trigger, onMarker) => {
     const r = await promise;
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(isAlive(grandPid), false, "the grandchild was killed with the tree");
+    if (process.platform === "win32") assert.ok([1, "SIGKILL"].includes(r.metadata.exit));
+    else assert.equal(r.metadata.exit, "SIGKILL");
     return r;
 };
 
@@ -1141,7 +1242,6 @@ test("timeout kills descendants, not just the direct child", async (t) => {
     const r = await assertTreeKilled(t, ({ tool, context, marker }) =>
         tool.execute({ argv: nodeScript(descendantScript(marker)), timeout_ms: 2000 }, context));
     assert.equal(r.metadata.killed, "timeout");
-    assert.equal(r.metadata.exit, "SIGKILL");
 });
 
 test("session stop kills descendants, not just the direct child", async (t) => {
@@ -1151,7 +1251,6 @@ test("session stop kills descendants, not just the direct child", async (t) => {
         return tool.execute({ argv: nodeScript(descendantScript(marker)), timeout_ms: 10_000 }, context);
     }, () => ac.abort());
     assert.equal(r.metadata.killed, "session-stop");
-    assert.equal(r.metadata.exit, "SIGKILL");
 });
 
 test("resolves and runs a project-local node_modules bin by bare name", async () => {
@@ -1212,7 +1311,8 @@ test("bare executables and npm launchers use the per-call PATH", async () => {
     assert.equal(npm.output.stdout, "npm entry");
     const shell = asserts.filter(({ action }) => action === "shell").at(-1);
     assert.equal(path.dirname(shell.metadata.exe), nodeDir);
-    assert.deepEqual(shell.resources, ["proc-exec-test-path", renderCommandLine([shell.metadata.exe, entry])]);
+    assert.deepEqual(shell.resources.slice(0, 2), ["proc-exec-test-path", renderCommandLine([shell.metadata.exe, entry])]);
+    assert.equal(shell.resources[2], `proc_exec ${JSON.stringify(shell.metadata.launch)}`);
     assert.deepEqual(shell.save, []);
 });
 
