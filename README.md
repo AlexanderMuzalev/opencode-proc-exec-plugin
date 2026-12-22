@@ -70,19 +70,24 @@ directory. The limit controls how much text OpenCode sees.
 
 ## Install
 
-### From GitHub
+### 1. From GitHub
 
-Replace `<owner>` with the GitHub account or organization that owns this repository.
+Install via the OpenCode CLI:
 
 ```sh
-opencode plugin add github:<owner>/opencode-plugin-proc-exec
+opencode plugin add github:AlexanderMuzalev/opencode-plugin-proc-exec
 ```
 
-Check `opencode plugin list`, then ask OpenCode to call `proc_exec` with
-`{"argv":["node","--version"]}`. With Node on PATH, expect the version on
-stdout and `exit=0`.
+Or reference it directly in opencode.jsonc:
 
-### From a local checkout
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["github:AlexanderMuzalev/opencode-plugin-proc-exec"]
+}
+```
+
+### 2. From a local checkout
 
 Choose one of the [OpenCode plugin installation methods](https://opencode.ai/docs/plugins/).
 
