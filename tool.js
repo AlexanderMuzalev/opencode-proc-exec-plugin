@@ -624,23 +624,29 @@ export function createTool(ctx, getShimMap, options = {}) {
                 if (context.signal?.aborted) return stopped();
             }
 
-            // Match rules for the requested command. When PATH is overridden,
-            // also authorize the executable and arguments that will be launched.
+            // Check both command forms, and bind saved approvals to their
+            // combination and cwd. An override needs a distinct resource even
+            // when an earlier call already saved both command forms.
             // Rejections surface as Tool.Error; let them propagate. Everything
             // below this point has filesystem side effects.
             const commandLine = renderCommandLine(argv);
+            const launched = renderCommandLine([spawnExe, ...spawnArgs]);
+            const envKeys = Object.keys(envOverrides ?? {});
+            const custom = Boolean(cwdInput || envKeys.length || inlineStdin !== null || allPaths.length);
+            // Keep environment values and inline input out of permission logs.
+            const launch = {
+                cwd, command: commandLine, target: launched,
+                ...(custom ? { custom: true, envKeys, inlineStdin: inlineStdin !== null, files: allPaths } : {}),
+            };
+            const resources = [...new Set([commandLine, launched, `proc_exec ${JSON.stringify(launch)}`])];
             await ctx.permission.assert({
                 sessionID: context.sessionID,
                 agent: context.agent,
                 source,
                 action: "shell",
-                resources: lookupWithOverride
-                    ? [commandLine, renderCommandLine([spawnExe, ...spawnArgs])]
-                    : [commandLine],
-                // Save the exact command only when the lookup used the default
-                // PATH and the command contains no wildcards.
-                save: lookupWithOverride || /[*?]/.test(commandLine) ? [] : [commandLine],
-                metadata: { argv: [...argv], resolved: res.via ?? "explicit path", exe: spawnExe },
+                resources,
+                save: custom || resources.some((r) => /[*?]/.test(r)) ? [] : [...resources],
+                metadata: { argv: [...argv], resolved: res.via ?? "explicit path", exe: spawnExe, launch },
             });
             if (context.signal?.aborted) return stopped();
 

@@ -89,13 +89,13 @@ approvals still apply. A few details matter:
 
 - The **command line as you wrote it** is a permission resource, with unsafe
   elements JSON-quoted. A rule such as `playwright-cli *` matches that resource.
-  For bare commands with a per-call `PATH`, permission also covers the resolved
-  executable and its arguments. Both kinds of launch include the resolved
-  target and exact `argv` in permission `metadata`.
-- "Allow always" saves only that exact command line. If the line contains `*`
-  or `?` no pattern is saved, since those are wildcards in permission rules
-  and would broaden the approval. Bare-command launches with a per-call `PATH`
-  override also skip saved approval patterns.
+  OpenCode also checks the resolved command (including npm entry points) and
+  a `proc_exec` resource combining both commands with the working directory.
+  A rule allowing only the original command may still prompt for these resources.
+- "Allow always" can save those resources for default launches. Explicit working
+  directories, environment overrides, stdin and file redirections disable saving
+  and require a separate context check. Environment values and inline stdin are
+  omitted from that check. Wildcards (`*` or `?`) in any resource disable saving.
 - `proc_exec` checks `cwd`, `stdin_file`, `*_file`, and a **path-shaped
   `argv[0]`** for `external_directory` before checking `shell` permission. For
   a bare command, it also checks the executable when `env` overrides `PATH`.
