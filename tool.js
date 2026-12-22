@@ -156,7 +156,7 @@ export const OUTPUT = {
         path: { type: "string", description: "File path involved in a validation failure" },
         code: { type: ["string", "number"], description: "OS or Node error code" },
         message: { type: "string", description: "Error message" },
-        stream_errors: { type: "string", description: "Semicolon-joined file stream failures" },
+        stream_errors: { type: "string", description: "Semicolon-joined stream failures and incomplete capture notices" },
         stdout: { type: "string", description: "Inline UTF-8 stdout (truncated at 32 KiB)" },
         stderr: { type: "string", description: "Inline UTF-8 stderr (truncated at 32 KiB)" },
     },
@@ -322,39 +322,47 @@ function mergeEnv(overrides) {
     return merged;
 }
 
-// Ends the output streams, then calls done() once they are flushed. Each
-// stream contributes exactly one signal (finish or error): passing a callback
-// to .end() as well would double-count it, because end(cb) itself listens for
-// 'finish'. The grace timer guarantees done() even if a stream gets stuck.
+// End the output streams and report any that closed early or failed to flush
+// before the grace deadline. Stream errors are recorded by the caller.
 export function flushAndResolve(outFiles, done, graceMs = FLUSH_GRACE_MS) {
-    const pending = outFiles.filter((o) => !o.stream.destroyed);
-    if (pending.length === 0) {
-        done();
+    const pending = new Set(outFiles.filter((o) => !o.stream.destroyed && !o.stream.writableFinished));
+    if (pending.size === 0) {
+        done([]);
         return;
     }
-    let left = pending.length;
-    let called = false;
-    let grace;
+    const incomplete = [];
     const finish = () => {
-        if (called) return;
-        called = true;
         clearTimeout(grace);
-        done();
+        done(incomplete);
     };
-    grace = setTimeout(finish, graceMs);
+    const grace = setTimeout(() => {
+        const stalled = [...pending];
+        pending.clear();
+        for (const file of stalled) {
+            incomplete.push({ file, reason: "flush timed out" });
+            file.stream.destroy();
+        }
+        finish();
+    }, graceMs);
     grace.unref?.();
-    for (const o of pending) {
-        let settled = false;
-        const tick = () => {
-            if (settled) return;
-            settled = true;
-            o.stream.removeListener("finish", tick);
-            o.stream.removeListener("error", tick);
-            if (--left === 0) finish();
+    for (const file of pending) {
+        const { stream } = file;
+        const complete = () => {
+            stream.removeListener("finish", complete);
+            stream.removeListener("error", complete);
+            stream.removeListener("close", onClose);
+            if (pending.delete(file) && pending.size === 0) finish();
         };
-        o.stream.once("finish", tick);
-        o.stream.once("error", tick);
-        o.stream.end(); // no callback: 'finish'/'error' above are the only signals
+        const onClose = () => {
+            if (pending.has(file) && !stream.writableFinished) {
+                incomplete.push({ file, reason: "closed before flush completed" });
+            }
+            complete();
+        };
+        stream.once("finish", complete);
+        stream.once("error", complete);
+        stream.once("close", onClose);
+        stream.end();
     }
 }
 
@@ -800,7 +808,10 @@ export function createTool(ctx, getShimMap, options = {}) {
                     // The child is gone: a paused stdin reader (the child never
                     // consumed it) must not keep an fd/event-loop handle alive.
                     stdinReader?.destroy();
-                    flushAndResolve(outFiles, () => {
+                    flushAndResolve(outFiles, (incomplete) => {
+                        for (const { file, reason } of incomplete) {
+                            streamErrors.push(`${file.label}_file: ${reason}, capture may be incomplete`);
+                        }
                         resolveOnce(renderReport(fields, {
                             stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
                             stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
@@ -820,6 +831,11 @@ export function createTool(ctx, getShimMap, options = {}) {
                     exitSignal = signal;
                     exitGrace = setTimeout(() => {
                         if (settled) return;
+                        for (const [name, stream] of [["stdout", child.stdout], ["stderr", child.stderr]]) {
+                            if (stream && !stream.readableEnded) {
+                                streamErrors.push(`${name}: pipe did not reach EOF, capture may be incomplete`);
+                            }
+                        }
                         child.stdout?.destroy();
                         child.stderr?.destroy();
                         child.stdin?.destroy();

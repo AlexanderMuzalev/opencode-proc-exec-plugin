@@ -199,10 +199,12 @@ test("resolveRealPath resolves a symlink and tolerates a missing leaf", () => {
 test("flushAndResolve settles on its grace timer when a stream never finishes", async () => {
     const stuck = new Writable({ write(_c, _e, cb) { /* never call cb */ } });
     stuck.write(Buffer.from("x"));
+    const file = { label: "stdout", stream: stuck };
     const start = Date.now();
-    await new Promise((resolve) => flushAndResolve([{ stream: stuck }], resolve, 50));
+    const incomplete = await new Promise((resolve) => flushAndResolve([file], resolve, 50));
     assert.ok(Date.now() - start < 2000);
-    stuck.destroy();
+    assert.deepEqual(incomplete, [{ file, reason: "flush timed out" }]);
+    assert.equal(stuck.destroyed, true);
 });
 
 test("the tool input schema is strict and requires a non-empty string argv", () => {
@@ -798,6 +800,8 @@ test("the exit grace settles with real exit info when stdio never reaches EOF", 
     assert.equal(r.metadata.exit, 7, "the 'exit' code is preserved");
     assert.equal(r.metadata.killed, "none");
     assert.ok(Date.now() - start < 2000, "did not wait indefinitely for 'close'");
+    assert.match(r.output.stream_errors, /stdout: pipe did not reach EOF/);
+    assert.match(r.content, /stderr: pipe did not reach EOF/);
     assert.equal(ref.current.stdout.destroyed, true);
     assert.equal(ref.current.stderr.destroyed, true);
     assert.equal(ref.current.stdin.destroyed, true);

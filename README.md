@@ -48,7 +48,7 @@ failure.
 | `path` | File validation failures | The offending input or output path, resolved where possible. |
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
 | `message` | Spawn failure | The error message from `spawn`. |
-| `stream_errors` | When an output file writer fails | Semicolon-joined file errors, e.g. `stdout_file: ENOSPC`. The process may still have succeeded — check `exit` as well. |
+| `stream_errors` | When stream I/O fails or capture may be incomplete | Semicolon-joined notices. A successful process exit can still have capture errors, so check this field alongside `exit`. |
 | `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 | `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 
@@ -182,16 +182,17 @@ real end-to-end check.
   not kill descendants**, so a process the child deliberately left running is
   preserved. Any descendant still holding the stdio pipes open — including
   after a normal exit — is bounded by the 2 s exit grace: the tool tears down
-  the pipes after `'exit'` and returns the real exit code/signal. Output
-  produced after that point is not captured.
+  the pipes after `'exit'` and returns the real exit code or signal. `stream_errors`
+  names pipes that were still open when the grace period expired.
 - `detached: true` on POSIX calls `setsid()`, so the child has no controlling
   terminal. Tools that read `/dev/tty` are affected (they already have piped
   stdio here).
 - Output files pointing at directories are rejected before the process is
   launched; `stdin_file`, `stdout_file` and `stderr_file` must all name distinct
   files.
-- Inline output is truncated (32 KiB per stream) and UTF-8-decoded best-effort;
-  the `*_file` outputs are byte-exact.
+- Inline output is truncated (32 KiB per stream) and UTF-8-decoded best-effort.
+  The `*_file` outputs preserve captured bytes. If a writer stalls while
+  flushing, `stream_errors` reports the incomplete capture.
 - A bin target that is neither an `.exe` nor a Node-launchable script fails
   loudly at resolution instead of half-working.
 - `external_directory` uses the session directory as its boundary; it does not
