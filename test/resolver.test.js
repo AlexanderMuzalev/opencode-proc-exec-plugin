@@ -119,6 +119,19 @@ test("buildShimMap tolerates a missing or empty prefix", () => {
     assert.deepEqual(buildShimMap(path.join(tmp(), "nope")), emptyMap());
 });
 
+test("malformed package metadata does not interrupt global or local bin lookup", () => {
+    const root = tmp();
+    pkg(root, "null-package", null);
+    pkg(root, "bad-name", { name: 123, bin: "cli.js" });
+    pkg(root, "bad-version", { name: "bad-version", version: { toString: 1 }, bin: "cli.js" });
+    pkg(root, "bad-bin", { name: "bad-bin", bin: ["cli.js"] });
+    const valid = pkg(root, "tools", { name: "tools", bin: { bad: 42, good: "good.js" } });
+    const map = buildShimMap(root);
+    assert.deepEqual([...map.bins.keys()], ["good"]);
+    assert.deepEqual(findLocalNpmBin("good", root).hit.args, [path.join(valid, "good.js")]);
+    assert.equal(findLocalNpmBin("bad-name", root), null);
+});
+
 test("findOnPath finds real executables and reports shell shims", (t) => {
     const dir = tmp();
     const exe = path.join(dir, WIN ? "mytool.exe" : "mytool");

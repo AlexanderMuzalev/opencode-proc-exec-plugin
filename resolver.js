@@ -73,12 +73,15 @@ export function compareVersions(a, b) {
 }
 
 function binEntries(pkg, dirName) {
+    if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) return [];
+    if (pkg.name !== undefined && (typeof pkg.name !== "string" || !pkg.name.trim())) return [];
+    if (pkg.version !== undefined && typeof pkg.version !== "string") return [];
     const bin = pkg.bin;
     if (!bin) return [];
     if (typeof bin === "string") {
         return [[pkg.name?.split("/").pop() ?? dirName, bin]];
     }
-    return Object.entries(bin);
+    return typeof bin === "object" && !Array.isArray(bin) ? Object.entries(bin) : [];
 }
 
 function isExecutable(p) {
@@ -98,7 +101,7 @@ function collect(pkgDir, dirName, out) {
         return; // not a package we can read a bin from; skip silently
     }
     for (const [name, target] of binEntries(pkg, dirName)) {
-        if (typeof target !== "string" || target === "") continue;
+        if (!name.trim() || typeof target !== "string" || !target.trim() || target.includes("\0")) continue;
         const abs = path.resolve(pkgDir, target);
         const ext = path.extname(abs).toLowerCase();
         if (SHIM_EXTS.includes(ext)) {
