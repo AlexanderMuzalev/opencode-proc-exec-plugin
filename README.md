@@ -10,14 +10,18 @@ element. `proc_exec` launches the program with `shell: false`.
 
 ## Why this plugin?
 
-- **Literal arguments.** Escape strings once for JSON. The shell never expands them.
-- **Windows npm support.** Use the bare command name to launch an installed
+- **Literal arguments** — escape strings once for JSON. The shell never expands them.
+- **Windows npm support** — use the bare command name to launch an installed
   package entry point directly, bypassing its PowerShell and batch wrappers.
-- **Readable output.** Preview up to 32 KiB per stream by default. Configure
+- **Readable output** — preview up to 32 KiB per stream by default. Configure
   a legacy code page for programs that write non-UTF-8 text.
-- **Raw file capture.** Save the original bytes separately from the previews.
-- **OpenCode permissions.** Check the requested and resolved commands, working
-  directory, and external file locations before launch.
+- **Raw file capture** — save the original bytes separately from the previews.
+- **Native OpenCode permissions** — before launch, `proc_exec` checks the
+  requested and resolved commands and launch context against `shell` rules.
+  It follows symlinks when checking paths against `external_directory` rules.
+- **Zero runtime dependencies** — uses only built-in runtime APIs
+  (`node:child_process`, `node:fs`, `node:path`, and `TextDecoder`) alongside
+  `@opencode/plugin`, its only package dependency.
 
 Use `proc_exec` for a single program. Use the shell for pipelines, command
 chaining, and variable expansion. Interactive programs need a terminal.
@@ -335,8 +339,7 @@ The tool includes the available details when it cannot launch a command.
 | `code` | OS or runtime error code, such as `ENOENT`. |
 | `message` | Underlying error message. |
 
-<details>
-<summary><strong>Error codes</strong></summary>
+#### Error codes
 
 | Category | Codes |
 | --- | --- |
@@ -349,10 +352,7 @@ The tool includes the available details when it cannot launch a command.
 | File conflicts | `duplicate-path` |
 | Launch | `spawn-failed`, `session-stopped` |
 
-</details>
-
-<details>
-<summary><strong>Full structured output example</strong></summary>
+### Full structured output example
 
 The same command that printed `Hello, world!` above could return this
 `output` object.
@@ -377,8 +377,6 @@ The same command that printed `Hello, world!` above could return this
   "stderr": ""
 }
 ```
-
-</details>
 
 ## Permissions
 
@@ -480,19 +478,40 @@ executables on PATH and resolve through step 3.
 
 ## Test
 
+Run the suite from the repository root with OpenCode's bundled Bun to test
+the same runtime that hosts the plugin. Replace the example path with the
+native OpenCode executable. Keep Node.js 20 or newer on `PATH` for tests
+that launch Node and npm packages. The suite uses a local stand-in for
+`@opencode/plugin`, so you can skip dependency installation.
+
+**PowerShell**
+
+```powershell
+$previous = $env:BUN_BE_BUN
+try {
+    $env:BUN_BE_BUN = "1"
+    & "C:\path\to\opencode.exe" test
+} finally {
+    $env:BUN_BE_BUN = $previous
+}
+```
+
+**Linux and macOS**
+
 ```sh
+BUN_BE_BUN=1 /path/to/opencode test
+```
+
+You can also run the same suite with standalone Bun or Node.js.
+
+```sh
+# Standalone Bun
+bun test
+
+# Node.js
 npm test
 ```
 
-The tool logic lives in `tool.js` and does not import `@opencode/plugin`, so the
-suite (`test/`) runs with plain `node --test` and no install step. It covers
-name resolution (including version precedence, PATH extensions and quoted
-entries), report escaping, stream flushing, permission gating, path aliasing and
-end-to-end process launches (stdout/stderr, stdin files, truncation, timeout,
-abort, grandchildren, process-tree kills and error paths). `createTool` takes
-an optional `{ spawn, exitGraceMs, killTree }` third argument so the post-exit
-safety net and the tree-kill paths can be driven deterministically without
-relying on OS pipe-inheritance behaviour. `killTree` is also exported with
-`{ platform, spawn, kill }` seams so both the POSIX and Windows branches are
-testable on any host; the POSIX branch still needs a Linux/macOS runner for a
-real end-to-end check.
+The suite covers executable resolution, permissions, output decoding,
+file capture and cancellation. Run it on both Windows and a POSIX host
+to exercise each platform's process-tree cleanup end to end.
