@@ -121,6 +121,14 @@ const INPUT = {
                 "Kill the process tree after this many milliseconds. Default 120000. Session stop " +
                 "also kills it; on Windows descendants are killed best-effort via taskkill.",
         },
+        encoding: {
+            type: "string",
+            description: "Preview encoding for both streams. Default auto tries UTF-8 first. An explicit decoder label disables fallback.",
+        },
+        fallback_encoding: {
+            type: "string",
+            description: "Override the plugin fallback for invalid UTF-8 previews, e.g. windows-1251 or ibm866.",
+        },
         inline_limit: {
             ...inlineLimitSchema,
             description: "Maximum bytes shown separately for stdout and stderr. Defaults to the plugin setting (32 KiB initially). Use 0 to omit both previews.",
@@ -170,8 +178,12 @@ export const OUTPUT = {
         code: { type: ["string", "number"], description: "OS or Node error code" },
         message: { type: "string", description: "Error message" },
         stream_errors: { type: "string", description: "Semicolon-joined stream failures and incomplete capture notices" },
-        stdout: { type: "string", description: "Inline UTF-8 stdout capped at inline_limit bytes" },
-        stderr: { type: "string", description: "Inline UTF-8 stderr capped at inline_limit bytes" },
+        stdout_encoding: { type: "string", description: "Decoder used for stdout" },
+        stderr_encoding: { type: "string", description: "Decoder used for stderr" },
+        stdout_fallback: { type: "boolean", description: "Used fallback decoding for stdout" },
+        stderr_fallback: { type: "boolean", description: "Used fallback decoding for stderr" },
+        stdout: { type: "string", description: "Decoded stdout preview capped at inline_limit input bytes" },
+        stderr: { type: "string", description: "Decoded stderr preview capped at inline_limit input bytes" },
     },
 };
 
@@ -195,6 +207,8 @@ export function renderReport(fields, streams, verbose = false) {
     const lines = [];
     for (const [key, value] of Object.entries(metadata)) {
         if (verbose || COMPACT_REPORT_FIELDS.has(key) ||
+            (key.endsWith("_encoding") && value !== "utf-8") ||
+            (key.endsWith("_fallback") && value === true) ||
             (key === "cwd" && fields.error === "invalid-cwd") ||
             (key === "killed" && value !== "none") ||
             (key === "inline_truncated" && value === "yes")) {
@@ -473,6 +487,11 @@ export function killTree(child, options = {}) {
 // EXIT_GRACE_MS are used.
 export function createTool(ctx, getShimMap, options = {}) {
     const { inlineLimit: defaultLimit = INLINE_LIMIT } = ctx.options ?? {};
+    const configuredFallback = ctx.options?.fallbackEncoding;
+    const defaultFallback = canonicalEncoding(configuredFallback);
+    if (configuredFallback !== undefined && !defaultFallback) {
+        throw new RangeError("proc_exec: fallbackEncoding must be a supported TextDecoder label");
+    }
     if (!validInlineLimit(defaultLimit)) {
         throw new RangeError(`proc_exec: inlineLimit must be an integer from 0 to ${MAX_INLINE_LIMIT}`);
     }
@@ -501,6 +520,13 @@ export function createTool(ctx, getShimMap, options = {}) {
                     error: "invalid-inline-limit",
                     hint: `inline_limit must be an integer from 0 to ${MAX_INLINE_LIMIT}`,
                 });
+            }
+            const { encoding: requested = "auto", fallback_encoding: override } = input;
+            const encoding = requested === "auto" ? requested : canonicalEncoding(requested);
+            const fallback = override === undefined ? defaultFallback : canonicalEncoding(override);
+            if (!encoding || (override !== undefined && !fallback)) {
+                const field = !encoding ? "encoding" : "fallback_encoding";
+                return reply({ error: "invalid-encoding", hint: `${field} must be a supported TextDecoder label` });
             }
             const location = await sessionLocation(ctx, context);
             const baseDir = location.directory;
@@ -720,7 +746,18 @@ export function createTool(ctx, getShimMap, options = {}) {
             return await new Promise((resolveOnce) => {
                 const outState = { chunks: [], total: 0, buffered: 0 };
                 const errState = { chunks: [], total: 0, buffered: 0 };
-                const preview = (state) => decodeInline(Buffer.concat(state.chunks), state.total > limit, limit);
+                const preview = (state, inProgress) => decodePreview(
+                    Buffer.concat(state.chunks), inProgress || state.total > limit, encoding, fallback,
+                );
+                const previews = (inProgress) => {
+                    const out = preview(outState, inProgress);
+                    const err = preview(errState, inProgress);
+                    return {
+                        stdout: out.text, stderr: err.text,
+                        stdout_encoding: out.encoding, stderr_encoding: err.encoding,
+                        stdout_fallback: out.fallback, stderr_fallback: err.fallback,
+                    };
+                };
                 let timedOut = false;
                 let aborted = false;
                 let settled = false;
@@ -739,8 +776,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                             cwd,
                             stdout_bytes: outState.total,
                             stderr_bytes: errState.total,
-                            stdout: preview(outState),
-                            stderr: preview(errState),
+                            ...previews(true),
                         })).catch(() => { /* progress reporting is best-effort */ });
                     } catch { /* progress reporting is best-effort */ }
                 };
@@ -895,11 +931,9 @@ export function createTool(ctx, getShimMap, options = {}) {
                         for (const { file, reason } of incomplete) {
                             streamErrors.push(`${file.label}_file: ${reason}, capture may be incomplete`);
                         }
-                        resolveOnce(renderReport(fields, {
-                            stdout: preview(outState),
-                            stderr: preview(errState),
-                            streamErrors,
-                        }, verbose));
+                        const { stdout, stderr, ...decoding } = previews(false);
+                        if (!fields.error) Object.assign(fields, decoding);
+                        resolveOnce(renderReport(fields, { stdout, stderr, streamErrors }, verbose));
                     });
                 };
 
