@@ -62,7 +62,7 @@ values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | --- | --- |
 | `argv` | Command name or executable path, then arguments, one element per argument. Elements pass through verbatim: no quoting, expansion or globbing. A **relative** `argv[0]` (e.g. `./bin/tool`) is resolved against `cwd`, not the server's working directory. |
 | `cwd` | Working directory; relative paths resolve against the session directory; defaults to it. |
-| `env` | Optional object of environment variable overrides merged onto the inherited environment. |
+| `env` | Optional object of environment variable overrides merged onto the inherited environment. The effective `PATH` also governs executable lookup and npm's Node interpreter. |
 | `stdin` | Inline UTF-8 text delivered to the process's stdin. Mutually exclusive with `stdin_file`. |
 | `stdin_file` | Raw bytes become the process's stdin — for payloads too large or binary for `stdin`/argv. |
 | `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The inline copy is truncated at 32 KiB per stream and decoded as UTF-8. |
@@ -87,21 +87,22 @@ shell logic is needed, write it to a script file and launch the script
 Launches assert the `shell` permission, so deny rules, prompts and saved
 approvals still apply. A few details matter:
 
-- The permission resource is the **command line as you wrote it**, rendered
-  unambiguously (unsafe elements are JSON-quoted), not the resolved executable
-  path. A rule such as `playwright-cli *` therefore matches. The resolved
-  target and exact `argv` are attached as permission `metadata`.
+- The **command line as you wrote it** is a permission resource, with unsafe
+  elements JSON-quoted. A rule such as `playwright-cli *` matches that resource.
+  For bare commands with a per-call `PATH`, permission also covers the resolved
+  executable and its arguments. Both kinds of launch include the resolved
+  target and exact `argv` in permission `metadata`.
 - "Allow always" saves only that exact command line. If the line contains `*`
   or `?` no pattern is saved, since those are wildcards in permission rules
-  and would broaden the approval.
+  and would broaden the approval. Bare-command launches with a per-call `PATH`
+  override also skip saved approval patterns.
 - Paths outside the session directory (`cwd`, `stdin_file`, `*_file`, and a
   **path-shaped `argv[0]`**) trigger an `external_directory` check first, like
-  the built-in shell tool. Bare command names resolve to system locations and
-  are not checked. The `allow *` base policy means this only prompts when you
-  configured a rule.
-- There is no shell scanner here: with `shell: false` there are no compound
-  commands or subcommands to extract. Rules are matched against the single
-  command line above.
+  the built-in shell tool. For a bare command, this also checks the executable
+  when `env` overrides `PATH`. The `allow *` base policy means this only
+  prompts when you configured a rule.
+- With `shell: false`, there are no compound commands or subcommands for a
+  shell scanner to extract.
 
 ## Name resolution
 
@@ -127,6 +128,11 @@ Bare names are resolved in this order:
    executable bit is checked on POSIX).
 4. **Bundled Node `node_modules` bin** — packages installed alongside the `node`
    executable on PATH (such as `npm` and `npx` on Windows).
+
+PATH lookup uses the per-call environment and resolves relative entries against
+`cwd`. On Windows, `Path` and `PATH` are equivalent. Set `PATH` to an empty
+string to skip PATH lookup. Project and global npm bins still use the standard
+lookup order, but bins that require Node need it on the effective PATH.
 
 Bare names that already carry an extension (`node.exe`, `powershell.exe`,
 `tool.cmd`) are probed verbatim on PATH rather than having a second extension

@@ -216,8 +216,8 @@ function cleanPathEntry(entry) {
     return trimmed;
 }
 
-export function findOnPath(name) {
-    const dirs = (process.env.PATH ?? "")
+export function findOnPath(name, pathValue = process.env.PATH ?? "", cwd = process.cwd()) {
+    const dirs = pathValue
         .split(path.delimiter)
         .map(cleanPathEntry)
         .filter(Boolean);
@@ -232,7 +232,7 @@ export function findOnPath(name) {
     let shim = null;
     for (const dir of dirs) {
         for (const suffix of execExts) {
-            const cand = path.join(dir, name + suffix);
+            const cand = path.resolve(cwd, dir, name + suffix);
             try {
                 if (!fs.statSync(cand).isFile()) continue;
                 if (!WIN) fs.accessSync(cand, fs.constants.X_OK);
@@ -240,7 +240,7 @@ export function findOnPath(name) {
             } catch { /* keep looking */ }
         }
         for (const suffix of shimExts) {
-            const cand = path.join(dir, name + suffix);
+            const cand = path.resolve(cwd, dir, name + suffix);
             try {
                 if (fs.statSync(cand).isFile()) {
                     if (!shim) shim = cand;
@@ -252,13 +252,18 @@ export function findOnPath(name) {
     return { shim };
 }
 
-function formatBinHit(name, hit, scopeLabel) {
-    // Pin node to a real executable when possible; leave it bare so the
-    // ENOENT hint still fires when node is missing from PATH entirely.
+function formatBinHit(name, hit, scopeLabel, lookup) {
     let exe = hit.exe;
     if (exe === "node") {
-        const found = findOnPath("node");
-        if (found.exe) exe = found.exe;
+        exe = lookup("node").exe;
+        if (!exe) {
+            return {
+                error: "spawn-failed",
+                code: "ENOENT",
+                message: "Node executable missing from PATH",
+                hint: "node was not found on PATH; it is required to run this npm package's entry",
+            };
+        }
     }
     const args = [...hit.args];
     return {
@@ -287,9 +292,10 @@ export function resolveCommand(name, mapOrGetter, options = {}) {
         }
         return { exe: name, args: [], via: "explicit path" };
     }
+    const lookup = (command) => findOnPath(command, options.pathValue, options.cwd);
     // 1. Project-local node_modules (walking up from cwd).
     const local = findLocalNpmBin(name, options.cwd);
-    if (local?.hit) return formatBinHit(name, local.hit, "local npm bin");
+    if (local?.hit) return formatBinHit(name, local.hit, "local npm bin", lookup);
     if (local?.shim) {
         return {
             error: "shell-shim",
@@ -299,7 +305,7 @@ export function resolveCommand(name, mapOrGetter, options = {}) {
     // 2. Global npm prefix (evaluated lazily so explicit paths skip scanning).
     const map = typeof mapOrGetter === "function" ? mapOrGetter() : mapOrGetter;
     const hit = map.bins.get(name);
-    if (hit) return formatBinHit(name, hit, "npm bin");
+    if (hit) return formatBinHit(name, hit, "npm bin", lookup);
     const shimTarget = map.shims.get(name);
     if (shimTarget) {
         return {
@@ -318,15 +324,15 @@ export function resolveCommand(name, mapOrGetter, options = {}) {
         };
     }
     // 3. Real executables on PATH.
-    const onPath = findOnPath(name);
+    const onPath = lookup(name);
     if (onPath.exe) return { exe: onPath.exe, args: [], via: "PATH" };
     // 4. Packages bundled alongside the node executable (e.g. npm/npx on Windows
     //    live under <nodejs-dir>/node_modules/npm rather than %APPDATA%\npm).
-    const nodeOnPath = findOnPath("node");
+    const nodeOnPath = lookup("node");
     if (nodeOnPath.exe) {
         const bundled = buildShimMap(path.dirname(nodeOnPath.exe));
         const bundledHit = bundled.bins.get(name);
-        if (bundledHit) return formatBinHit(name, bundledHit, "npm bin");
+        if (bundledHit) return formatBinHit(name, bundledHit, "npm bin", lookup);
     }
     if (onPath.shim) {
         return {

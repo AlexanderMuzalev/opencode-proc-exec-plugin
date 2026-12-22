@@ -449,19 +449,6 @@ export function createTool(ctx, getShimMap, options = {}) {
                 return reply({ error: "invalid-cwd", cwd: cwdInput ?? baseDir, hint: "cwd could not be resolved" });
             }
 
-            const res = resolveCommand(argv[0], getShimMap, { cwd });
-            if (res.error) {
-                return reply({
-                    error: res.error,
-                    command: argv[0],
-                    ...(res.hint ? { hint: res.hint } : {}),
-                });
-            }
-
-            const spawnExe = res.via === "explicit path"
-                ? resolveSpawnExe(cwd, res.exe)
-                : res.exe;
-
             let envOverrides = null;
             if (input?.env !== undefined) {
                 const rawEnv = input.env;
@@ -479,6 +466,25 @@ export function createTool(ctx, getShimMap, options = {}) {
                 }
                 envOverrides = rawEnv;
             }
+            const spawnEnv = mergeEnv(envOverrides);
+            const pathKey = (key) => (process.platform === "win32" ? key.toUpperCase() : key) === "PATH";
+            const overridesPath = Object.keys(envOverrides ?? {}).some(pathKey);
+            const pathValue = Object.entries(spawnEnv ?? process.env).find(([key]) => pathKey(key))?.[1] ?? "";
+            const res = resolveCommand(argv[0], getShimMap, { cwd, pathValue });
+            if (res.error) {
+                return reply({
+                    error: res.error,
+                    command: argv[0],
+                    ...(res.code ? { code: res.code } : {}),
+                    ...(res.message ? { message: res.message } : {}),
+                    ...(res.hint ? { hint: res.hint } : {}),
+                });
+            }
+
+            const explicitExe = res.via === "explicit path";
+            const spawnExe = explicitExe ? resolveSpawnExe(cwd, res.exe) : res.exe;
+            const spawnArgs = [...res.args, ...argv.slice(1)];
+            const lookupWithOverride = overridesPath && !explicitExe;
 
             let inlineStdin = null;
             if (input?.stdin !== undefined) {
@@ -574,13 +580,9 @@ export function createTool(ctx, getShimMap, options = {}) {
             // directories first, then the shell action. The base `allow *`
             // policy means this only prompts when the user configured a rule.
             const realBaseDir = resolveRealPath(baseDir);
-            // A path-shaped argv[0] names an executable the command touches,
-            // so it takes part in the same external_directory check as cwd and
-            // the file paths. Bare names resolve to system locations, which
-            // the built-in shell tool does not check either. If its real path
-            // cannot be verified, force the check rather than trusting it.
-            const exeReal = res.via === "explicit path" ? resolveRealPath(spawnExe) : undefined;
-            const uncheckedExe = res.via === "explicit path" && exeReal === null ? spawnExe : null;
+            // Check explicit targets and targets selected with a caller-supplied PATH.
+            const exeReal = explicitExe || lookupWithOverride ? resolveRealPath(spawnExe) : undefined;
+            const uncheckedExe = exeReal === null ? spawnExe : null;
             const external = [
                 cwd,
                 ...(exeReal ? [exeReal] : []),
@@ -601,8 +603,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                 if (context.signal?.aborted) return stopped();
             }
 
-            // Build the resource from the user's argv, not from the resolved
-            // executable: rules such as `playwright-cli *` must still match.
+            // Match rules for the requested command. When PATH is overridden,
+            // also authorize the executable and arguments that will be launched.
             // Rejections surface as Tool.Error; let them propagate. Everything
             // below this point has filesystem side effects.
             const commandLine = renderCommandLine(argv);
@@ -611,18 +613,17 @@ export function createTool(ctx, getShimMap, options = {}) {
                 agent: context.agent,
                 source,
                 action: "shell",
-                resources: [commandLine],
-                // Save only the exact command line, and never when it contains
-                // wildcard characters that would broaden the saved pattern.
-                save: /[*?]/.test(commandLine) ? [] : [commandLine],
+                resources: lookupWithOverride
+                    ? [commandLine, renderCommandLine([spawnExe, ...spawnArgs])]
+                    : [commandLine],
+                // Save the exact command only when the lookup used the default
+                // PATH and the command contains no wildcards.
+                save: lookupWithOverride || /[*?]/.test(commandLine) ? [] : [commandLine],
                 metadata: { argv: [...argv], resolved: res.via ?? "explicit path", exe: spawnExe },
             });
             if (context.signal?.aborted) return stopped();
 
             const timeoutMs = normalizeTimeoutMs(input?.timeout_ms);
-            const spawnArgs = [...res.args, ...argv.slice(1)];
-
-            const spawnEnv = mergeEnv(envOverrides);
 
             let child;
             try {
@@ -856,9 +857,6 @@ export function createTool(ctx, getShimMap, options = {}) {
                         ...(res.via ? { resolved: res.via } : {}),
                         code: e.code ?? "unknown",
                         message: e.message,
-                        ...(e.code === "ENOENT" && spawnExe === "node"
-                            ? { hint: "node was not found on PATH; it is required to run this npm package's entry" }
-                            : {}),
                     });
                 });
 

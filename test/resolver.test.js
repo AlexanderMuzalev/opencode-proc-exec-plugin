@@ -151,6 +151,16 @@ test("findOnPath ignores non-executable files on POSIX", (t) => {
     assert.equal(findOnPath("plainfile").exe, undefined);
 });
 
+test("PATH lookup anchors relative entries at the command cwd", () => {
+    const cwd = tmp();
+    const bin = path.join(cwd, "bin");
+    fs.mkdirSync(bin);
+    const exe = path.join(bin, WIN ? "relative-tool.exe" : "relative-tool");
+    fs.writeFileSync(exe, "placeholder", { mode: 0o755 });
+    assert.equal(resolveCommand("relative-tool", emptyMap(), { cwd, pathValue: "bin" }).exe, exe);
+    assert.equal(resolveCommand("relative-tool", emptyMap(), { cwd, pathValue: "" }).error, "not-found");
+});
+
 test("resolveCommand: validation, explicit paths and clear failures", () => {
     assert.equal(resolveCommand("", emptyMap()).error, "empty-command");
     assert.equal(resolveCommand("   ", emptyMap()).error, "empty-command");

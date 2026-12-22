@@ -710,22 +710,18 @@ test("a relative argv[0] resolving outside the session is checked as external", 
     assert.equal(fs.existsSync(shell.metadata.exe), true);
 });
 
-test("a missing node on PATH produces an actionable hint", (t) => {
-    const old = process.env.PATH;
-    process.env.PATH = tmp(); // a directory with no node executable
-    t.after(() => { process.env.PATH = old; });
+test("a missing node on the effective PATH produces an actionable hint", async () => {
     const map = {
         bins: new Map([["mytool", {
             exe: "node", args: ["missing-entry.js"], version: "1.0.0", pkg: "mytool",
         }]]),
         shims: new Map(),
     };
-    const { tool, context } = harness({ map });
-    return (async () => {
-        const r = await tool.execute({ argv: ["mytool"] }, context);
-        assert.equal(r.metadata.error, "spawn-failed");
-        assert.match(r.metadata.hint, /node was not found on PATH/);
-    })();
+    const { tool, context } = harness({ map, toolOptions: { spawn: () => assert.fail("unexpected spawn") } });
+    const r = await tool.execute({ argv: ["mytool"], env: { PATH: "" } }, context);
+    assert.equal(r.metadata.error, "spawn-failed");
+    assert.equal(r.metadata.code, "ENOENT");
+    assert.match(r.metadata.hint, /node was not found on PATH/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1137,6 +1133,36 @@ test("env overrides are merged into the child environment and validated", async 
     assert.equal((await tool.execute({ argv: nodeScript("0"), env: "bad" }, context)).metadata.error, "invalid-env");
     assert.equal((await tool.execute({ argv: nodeScript("0"), env: { "A=B": "1" } }, context)).metadata.error, "invalid-env");
     assert.equal((await tool.execute({ argv: nodeScript("0"), env: { OK: 123 } }, context)).metadata.error, "invalid-env");
+});
+
+test("bare executables and npm launchers use the per-call PATH", async () => {
+    const base = tmp();
+    const entry = path.join(base, "entry.js");
+    fs.writeFileSync(entry, "process.stdout.write('npm entry')");
+    const map = {
+        bins: new Map([["proc-exec-test-path", {
+            exe: "node", args: [entry], version: "1.0.0", pkg: "proc-exec-test-path",
+        }]]),
+        shims: new Map(),
+    };
+    const { tool, context, asserts } = harness({ base, map });
+    const nodeDir = path.dirname(process.execPath);
+    const pathKey = process.platform === "win32" ? "Path" : "PATH";
+    const env = { [pathKey]: nodeDir };
+
+    const missing = await tool.execute({ argv: ["node"], env: { [pathKey]: "" } }, context);
+    assert.equal(missing.output.error, "not-found");
+
+    const direct = await tool.execute({ argv: ["node", "-e", "process.stdout.write('direct')"], env }, context);
+    assert.equal(direct.output.stdout, "direct");
+    assert.equal(direct.output.resolved, "PATH");
+
+    const npm = await tool.execute({ argv: ["proc-exec-test-path"], env }, context);
+    assert.equal(npm.output.stdout, "npm entry");
+    const shell = asserts.filter(({ action }) => action === "shell").at(-1);
+    assert.equal(path.dirname(shell.metadata.exe), nodeDir);
+    assert.deepEqual(shell.resources, ["proc-exec-test-path", renderCommandLine([shell.metadata.exe, entry])]);
+    assert.deepEqual(shell.save, []);
 });
 
 test("inline stdin delivers UTF-8 text and rejects conflict with stdin_file", async () => {
