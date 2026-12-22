@@ -207,34 +207,33 @@ export function renderReport(fields, streams, verbose = false) {
     const output = { ...metadata, stdout: streams.stdout, stderr: streams.stderr };
     return { content: lines.join("\n"), metadata, output };
 }
-
-// Trim an incomplete trailing UTF-8 multi-byte sequence when a buffer was cut
-// off at a byte boundary so truncated inline output does not end in U+FFFD.
-function trimIncompleteUtf8(buf) {
-    if (buf.length === 0) return buf;
-    let i = buf.length - 1;
-    let cont = 0;
-    while (i >= 0 && cont < 3 && (buf[i] & 0xc0) === 0x80) {
-        i--;
-        cont++;
+export function canonicalEncoding(label) {
+    if (typeof label !== "string") return null;
+    try {
+        return new TextDecoder(label).encoding;
+    } catch {
+        return null;
     }
-    if (i < 0) return buf;
-    const lead = buf[i];
-    let expected = 1;
-    if ((lead & 0x80) === 0) expected = 1;
-    else if ((lead & 0xe0) === 0xc0) expected = 2;
-    else if ((lead & 0xf0) === 0xe0) expected = 3;
-    else if ((lead & 0xf8) === 0xf0) expected = 4;
-    else return buf;
-    return buf.length - i < expected ? buf.subarray(0, i) : buf;
 }
 
-// Stream handlers already cap the buffer and signal any discarded bytes.
+// Decode a fresh snapshot each time. Streaming mode defers an incomplete
+// trailing character while still rejecting malformed bytes inside the prefix.
+export function decodePreview(bytes, partial, encoding = "auto", fallback = null) {
+    const options = { stream: partial };
+    const primary = encoding === "auto" ? "utf-8" : encoding;
+    const tryFallback = encoding === "auto" && fallback && fallback !== "utf-8";
+    const decoder = new TextDecoder(primary, { fatal: Boolean(tryFallback) });
+    try {
+        return { text: decoder.decode(bytes, options), encoding: primary, fallback: false };
+    } catch (error) {
+        if (!tryFallback || !(error instanceof TypeError)) throw error;
+        const text = new TextDecoder(fallback).decode(bytes, options);
+        return { text, encoding: fallback, fallback: true };
+    }
+}
+
 export function decodeInline(buf, truncated = false, limit = INLINE_LIMIT) {
-    const cut = buf.length > limit;
-    let head = cut ? buf.subarray(0, limit) : buf;
-    if (cut || truncated) head = trimIncompleteUtf8(head);
-    return new TextDecoder("utf-8").decode(head);
+    return decodePreview(buf.subarray(0, limit), truncated || buf.length > limit).text;
 }
 
 // Unambiguous, newline-free rendering of the command line used for permission

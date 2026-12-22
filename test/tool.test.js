@@ -13,6 +13,8 @@ import {
     MAX_TIMEOUT_MS,
     createTool,
     decodeInline,
+    decodePreview,
+    canonicalEncoding,
     escapeField,
     flushAndResolve,
     killTree,
@@ -151,6 +153,19 @@ test("decodeInline caps at INLINE_LIMIT and avoids splitting UTF-8 sequences", (
     const preSliced = combined.subarray(0, INLINE_LIMIT);
     assert.equal(decodeInline(preSliced, true).length, INLINE_LIMIT - 1);
     assert.equal(decodeInline(preSliced, true).includes("\uFFFD"), false);
+});
+
+test("preview decoding distinguishes partial UTF-8 from malformed and complete input", () => {
+    assert.equal(canonicalEncoding("cp1251"), "windows-1251");
+    assert.equal(canonicalEncoding("cp866"), "ibm866");
+    assert.equal(canonicalEncoding("nonsense"), null);
+    const decode = (bytes, partial) => decodePreview(Buffer.from(bytes), partial, "auto", "windows-1251");
+    assert.deepEqual(decode([65, 0xd0], true), { text: "A", encoding: "utf-8", fallback: false });
+    assert.equal(decode([65, 0xd0, 0x94], false).text, "AД");
+    assert.equal(decode([65, 0xd0], false).text, "AР");
+    assert.equal(decode([0xff, 0xd0], true).text, "яР");
+    assert.equal(decodePreview(Buffer.from([0xd0, 0x94]), false, "windows-1251").text, "Р”");
+    assert.equal(decodePreview(Buffer.from([0xff]), false).text, "\uFFFD");
 });
 
 test("resolveFileInput resolves relative paths against the base directory", () => {
