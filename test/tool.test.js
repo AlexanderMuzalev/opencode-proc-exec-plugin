@@ -132,10 +132,10 @@ test("the output contract declares every field the tool can report", async () =>
 
 test("README documents every output contract field", () => {
     const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8");
-    const section = readme.split("### Report fields")[1].split("### Input")[0];
-    for (const key of Object.keys(OUTPUT.properties)) {
-        assert.ok(section.includes(`| \`${key}\` |`), `undocumented output field: ${key}`);
-    }
+    const section = readme.split(/^## Report fields\s*$/m)[1]?.split(/^## /m)[0];
+    assert.ok(section, "missing Report fields section");
+    const fields = Array.from(section.matchAll(/^\| `(\w+)` \|/gm), (match) => match[1]);
+    assert.deepEqual(fields.sort(), Object.keys(OUTPUT.properties).sort());
 });
 
 test("decodeInline caps at INLINE_LIMIT and avoids splitting UTF-8 sequences", () => {
