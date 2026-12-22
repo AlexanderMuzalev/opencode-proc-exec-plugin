@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import {
     EXIT_GRACE_MS,
     INLINE_LIMIT,
+    MAX_INLINE_LIMIT,
     MAX_TIMEOUT_MS,
     createTool,
     decodeInline,
@@ -279,6 +280,7 @@ test("verbose restores the full text report without changing the structured resu
         `duration_ms=${verbose.metadata.duration_ms}`,
         "stdout_bytes=6",
         "stderr_bytes=0",
+        `inline_limit=${INLINE_LIMIT}`,
         "inline_truncated=no",
         "--- stdout ---",
         "hello\n",
@@ -341,6 +343,8 @@ test("inline output truncates while stdout_file/stderr_file stay byte-exact", as
     }, context);
     assert.equal(r.metadata.inline_truncated, "yes");
     assert.equal(r.metadata.stdout_bytes, n);
+    assert.equal(r.output.inline_limit, 32768);
+    assert.equal(r.output.stdout.length, 32768);
     assert.equal(r.metadata.stderr_bytes, 2048);
     assert.equal(r.content.split("\n--- stdout ---\n")[0], [
         "exit=0",
@@ -352,6 +356,65 @@ test("inline output truncates while stdout_file/stderr_file stay byte-exact", as
     assert.equal(fs.statSync(outPath).size, n);
     assert.equal(fs.statSync(errPath).size, 2048);
     assert.equal(fs.readFileSync(outPath, "utf8"), "x".repeat(n));
+});
+
+test("inline_limit applies separately to each stream and trims split UTF-8", async () => {
+    const { tool, context } = harness();
+    const updates = [];
+    context.progress = (update) => updates.push(update);
+    const { output } = await tool.execute({
+        argv: nodeScript("process.stdout.write('aЖ'); process.stderr.write('bc')"),
+        inline_limit: 2,
+    }, context);
+    assert.equal(output.stdout, "a");
+    assert.equal(output.stderr, "bc");
+    assert.equal(output.stdout_bytes, 3);
+    assert.equal(output.inline_truncated, "yes");
+    assert.ok(updates.length > 0);
+    for (const update of updates) {
+        assert.ok(["", "a"].includes(update.stdout));
+        assert.ok(update.stderr.length <= 2);
+    }
+});
+
+test("zero inline_limit suppresses previews while retaining files and byte totals", async () => {
+    const { tool, context, base } = harness();
+    const updates = [];
+    context.progress = (update) => updates.push(update);
+    const result = await tool.execute({
+        argv: nodeScript("process.stdout.write('hello'); process.stderr.write('bye')"),
+        inline_limit: 0, stdout_file: "out", stderr_file: "err",
+    }, context);
+    assert.equal(result.metadata.inline_limit, 0);
+    assert.equal(result.metadata.inline_truncated, "yes");
+    assert.equal(result.metadata.stdout_bytes, 5);
+    assert.equal(result.metadata.stderr_bytes, 3);
+    assert.ok(updates.length > 0);
+    for (const report of [...updates, result.output]) {
+        assert.equal(report.stdout, "");
+        assert.equal(report.stderr, "");
+    }
+    assert.equal(fs.readFileSync(path.join(base, "out"), "utf8"), "hello");
+    assert.equal(fs.readFileSync(path.join(base, "err"), "utf8"), "bye");
+});
+
+test("maximum inline_limit allows previews larger than the default", async () => {
+    const { tool, context } = harness();
+    const { output } = await tool.execute({
+        argv: nodeScript("process.stdout.write('x'.repeat(65536))"), inline_limit: 1048576,
+    }, context);
+    assert.equal(output.stdout.length, 65536);
+    assert.equal(output.inline_truncated, "no");
+});
+
+test("invalid limits fail before launch or registration", async () => {
+    const { tool, ctx, context, asserts } = harness();
+    for (const value of [-1, 1.5, MAX_INLINE_LIMIT + 1, "10", null]) {
+        const result = await tool.execute({ argv: nodeScript("0"), inline_limit: value }, context);
+        assert.equal(result.output.error, "invalid-inline-limit");
+        assert.throws(() => createTool({ ...ctx, options: { inlineLimit: value } }), /inlineLimit/);
+    }
+    assert.deepEqual(asserts, []);
 });
 
 test("stdin_file delivers raw bytes", async () => {

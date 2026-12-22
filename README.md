@@ -23,6 +23,27 @@ text format can use this flag. Both modes return the same structured
 `Tool.Result.metadata` and `Tool.Result.output` fields, so callers can also read
 `exit` and other fields directly.
 
+### Inline output
+
+By default, `proc_exec` keeps the first 32 KiB of stdout and the first 32 KiB
+of stderr. Set `options.inlineLimit` in the [plugin configuration](#install)
+to change the default. Override it for one call with `inline_limit`. For
+example, allow 128 KiB per stream for a Playwright CLI snapshot.
+
+```json
+{
+  "argv": ["playwright-cli", "snapshot"],
+  "inline_limit": 131072
+}
+```
+
+Both settings accept whole bytes from 0 to 1,048,576 (1 MiB). An invalid
+plugin setting prevents tool registration. An invalid per-call value returns
+`invalid-inline-limit` before launch. Set the limit to 0 to omit preview text
+from progress updates and results. Byte counters and file captures still
+cover the full streams. If either stream produces more bytes than the limit,
+`inline_truncated` is `yes`, including when the limit is zero.
+
 ### Report fields
 
 These fields describe the structured result and the full text report. Fields
@@ -39,20 +60,21 @@ failure.
 | `duration_ms` | Success | Wall-clock milliseconds from just after spawn until the report is built. |
 | `stdout_bytes` | Success | Total bytes produced on stdout, including anything past the inline cap or written only to `stdout_file`. |
 | `stderr_bytes` | Success | The same, for stderr. |
-| `inline_truncated` | Success | `yes` if either stream exceeded 32 KiB, so at least one inline copy is cut short; `no` otherwise. |
+| `inline_limit` | After launch | Effective preview limit in bytes per stream. |
+| `inline_truncated` | Success | `yes` if either stream exceeded `inline_limit`, so at least one inline copy is cut short; `no` otherwise. |
 | `stdin` | When `stdin_file` was supplied | Absolute path of the file whose raw bytes became the process's stdin. |
 | `stdout_file` | When `stdout_file` was supplied | Absolute path of the byte-exact stdout capture. |
 | `stderr_file` | When `stderr_file` was supplied | Absolute path of the byte-exact stderr capture. |
-| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, `session-stopped`, or `spawn-failed`. |
+| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-inline-limit`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, `session-stopped`, or `spawn-failed`. |
 | `hint` | Most failures | An actionable explanation of the failure. |
 | `path` | File validation failures | The offending input or output path, resolved where possible. |
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
 | `message` | Spawn failure | The error message from `spawn`. |
 | `stream_errors` | When stream I/O fails or capture may be incomplete | Semicolon-joined notices. A successful process exit can still have capture errors, so check this field alongside `exit`. |
-| `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
-| `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
+| `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to `inline_limit` bytes, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
+| `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to `inline_limit` bytes, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 
-In both modes the inline streams are capped at 32 KiB each and decoded as
+In both modes the inline streams are decoded as
 UTF-8. The full report shows `(empty)` for an empty stream. CR/LF in text field
 values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 
@@ -65,8 +87,9 @@ values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | `env` | Optional object of environment variable overrides merged onto the inherited environment. The effective `PATH` also governs executable lookup and npm's Node interpreter. |
 | `stdin` | Inline UTF-8 text delivered to the process's stdin. Mutually exclusive with `stdin_file`. |
 | `stdin_file` | Raw bytes become the process's stdin — for payloads too large or binary for `stdin`/argv. |
-| `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The inline copy is truncated at 32 KiB per stream and decoded as UTF-8. |
+| `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The limit applies only to inline previews. |
 | `timeout_ms` | Kill the process after this long (default 120000). Stopping the session also kills it. |
+| `inline_limit` | Optional byte limit per stream, overriding the plugin default. See [Inline output](#inline-output). |
 | `verbose` | Boolean, defaults to `false`. Set to `true` for the full text report. |
 
 Capture files are opened after a successful launch. If opening a capture then
@@ -157,12 +180,13 @@ verify with `opencode plugin list`.
 ```jsonc
 {
   "plugins": [
-    { "package": "D:/path/to/plugins/proc-exec", "options": { "npmPrefix": "C:/optional/override" } }
+    { "package": "D:/path/to/plugins/proc-exec", "options": { "inlineLimit": 65536 } }
   ]
 }
 ```
 
-A plain string entry works too; `options` is only needed for `npmPrefix`.
+This example sets a 64 KiB default per stream. Both `inlineLimit` and
+`npmPrefix` are optional. A plain string entry uses the defaults.
 
 ## Test
 
@@ -203,7 +227,7 @@ real end-to-end check.
 - Output files pointing at directories are rejected before the process is
   launched; `stdin_file`, `stdout_file` and `stderr_file` must all name distinct
   files.
-- Inline output is truncated (32 KiB per stream) and UTF-8-decoded best-effort.
+- Inline output is truncated (32 KiB per stream by default) and UTF-8-decoded best-effort.
   The `*_file` outputs preserve captured bytes. If a writer stalls while
   flushing, `stream_errors` reports the incomplete capture.
 - A bin target that is neither an `.exe` nor a Node-launchable script fails

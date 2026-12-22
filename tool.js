@@ -14,7 +14,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveCommand } from "./resolver.js";
 
-export const INLINE_LIMIT = 32 * 1024; // bytes kept inline per stream
+export const INLINE_LIMIT = 32 * 1024; // default bytes kept inline per stream
+export const MAX_INLINE_LIMIT = 1024 * 1024;
+const inlineLimitSchema = { type: "integer", minimum: 0, maximum: MAX_INLINE_LIMIT };
+
+function validInlineLimit(value) {
+    return Number.isInteger(value) && value >= 0 && value <= MAX_INLINE_LIMIT;
+}
+
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 export const FLUSH_GRACE_MS = 5_000; // safety net so a stuck output file never hangs the tool
@@ -50,7 +57,7 @@ const DESCRIPTION = [
     "nonempty --- stdout --- and --- stderr --- sections. Set verbose: true",
     "for the full key=value report, including command, resolution, timing,",
     "byte counts, and empty stream sections. Both modes return structured",
-    "`output` and metadata. The inline copy is cut at 32 KiB per stream.",
+    "`output` and metadata. inline_limit controls the bytes shown per stream.",
     "stdout_file and stderr_file receive the full bytes.",
     "Launches assert the 'shell' permission and 'external_directory' for",
     "paths outside the session directory and its verified project checkout.",
@@ -114,6 +121,10 @@ const INPUT = {
                 "Kill the process tree after this many milliseconds. Default 120000. Session stop " +
                 "also kills it; on Windows descendants are killed best-effort via taskkill.",
         },
+        inline_limit: {
+            ...inlineLimitSchema,
+            description: "Maximum bytes shown separately for stdout and stderr. Defaults to the plugin setting (32 KiB initially). Use 0 to omit both previews.",
+        },
         verbose: {
             type: "boolean",
             description:
@@ -146,10 +157,11 @@ export const OUTPUT = {
         duration_ms: { type: "number", description: "Wall-clock duration of the call" },
         stdout_bytes: { type: "number", description: "Total stdout bytes produced" },
         stderr_bytes: { type: "number", description: "Total stderr bytes produced" },
+        inline_limit: { ...inlineLimitSchema, description: "Effective inline byte limit per stream" },
         inline_truncated: {
             type: "string",
             enum: ["yes", "no"],
-            description: "Whether either inline stream hit the 32 KiB cap",
+            description: "Whether either stream exceeded inline_limit",
         },
         stdin: { type: "string", description: "Absolute path of the stdin file" },
         stdout_file: { type: "string", description: "Absolute path of the stdout file" },
@@ -158,8 +170,8 @@ export const OUTPUT = {
         code: { type: ["string", "number"], description: "OS or Node error code" },
         message: { type: "string", description: "Error message" },
         stream_errors: { type: "string", description: "Semicolon-joined stream failures and incomplete capture notices" },
-        stdout: { type: "string", description: "Inline UTF-8 stdout (truncated at 32 KiB)" },
-        stderr: { type: "string", description: "Inline UTF-8 stderr (truncated at 32 KiB)" },
+        stdout: { type: "string", description: "Inline UTF-8 stdout capped at inline_limit bytes" },
+        stderr: { type: "string", description: "Inline UTF-8 stderr capped at inline_limit bytes" },
     },
 };
 
@@ -217,12 +229,10 @@ function trimIncompleteUtf8(buf) {
     return buf.length - i < expected ? buf.subarray(0, i) : buf;
 }
 
-// First INLINE_LIMIT bytes of buf, UTF-8-decoded. The cap is defensive: the
-// stdout/stderr data handlers already stop buffering at INLINE_LIMIT. The
-// report's inline_truncated flag comes from the stream byte totals instead.
-export function decodeInline(buf, truncated = false) {
-    const cut = buf.length > INLINE_LIMIT;
-    let head = cut ? buf.subarray(0, INLINE_LIMIT) : buf;
+// Stream handlers already cap the buffer and signal any discarded bytes.
+export function decodeInline(buf, truncated = false, limit = INLINE_LIMIT) {
+    const cut = buf.length > limit;
+    let head = cut ? buf.subarray(0, limit) : buf;
     if (cut || truncated) head = trimIncompleteUtf8(head);
     return new TextDecoder("utf-8").decode(head);
 }
@@ -463,6 +473,10 @@ export function killTree(child, options = {}) {
 // can be driven deterministically. In production the real spawn, killTree and
 // EXIT_GRACE_MS are used.
 export function createTool(ctx, getShimMap, options = {}) {
+    const { inlineLimit: defaultLimit = INLINE_LIMIT } = ctx.options ?? {};
+    if (!validInlineLimit(defaultLimit)) {
+        throw new RangeError(`proc_exec: inlineLimit must be an integer from 0 to ${MAX_INLINE_LIMIT}`);
+    }
     const spawnProcess = options.spawn ?? spawn;
     const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
     const killTreeProcess = options.killTree ?? killTree;
@@ -482,6 +496,13 @@ export function createTool(ctx, getShimMap, options = {}) {
                 return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
             }
 
+            const { inline_limit: limit = defaultLimit } = input;
+            if (!validInlineLimit(limit)) {
+                return reply({
+                    error: "invalid-inline-limit",
+                    hint: `inline_limit must be an integer from 0 to ${MAX_INLINE_LIMIT}`,
+                });
+            }
             const location = await sessionLocation(ctx, context);
             const baseDir = location.directory;
             if (context.signal?.aborted) return stopped();
@@ -700,6 +721,7 @@ export function createTool(ctx, getShimMap, options = {}) {
             return await new Promise((resolveOnce) => {
                 const outState = { chunks: [], total: 0, buffered: 0 };
                 const errState = { chunks: [], total: 0, buffered: 0 };
+                const preview = (state) => decodeInline(Buffer.concat(state.chunks), state.total > limit, limit);
                 let timedOut = false;
                 let aborted = false;
                 let settled = false;
@@ -718,8 +740,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                             cwd,
                             stdout_bytes: outState.total,
                             stderr_bytes: errState.total,
-                            stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
-                            stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
+                            stdout: preview(outState),
+                            stderr: preview(errState),
                         })).catch(() => { /* progress reporting is best-effort */ });
                     } catch { /* progress reporting is best-effort */ }
                 };
@@ -737,7 +759,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                     }
                 };
 
-                // Inline buffering keeps the first INLINE_LIMIT bytes of each
+                // Inline buffering keeps the first configured bytes of each
                 // stream. Byte totals keep counting everything, and the file
                 // writers receive every chunk. Ignoring backpressure would
                 // queue unbounded data in memory for large outputs, so pause
@@ -763,8 +785,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                     childStream.on("data", (raw) => {
                         const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
                         state.total += chunk.length;
-                        if (state.buffered < INLINE_LIMIT) {
-                            const take = Math.min(chunk.length, INLINE_LIMIT - state.buffered);
+                        if (state.buffered < limit) {
+                            const take = Math.min(chunk.length, limit - state.buffered);
                             state.chunks.push(chunk.subarray(0, take));
                             state.buffered += take;
                         }
@@ -833,7 +855,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                     duration_ms: Date.now() - started,
                     stdout_bytes: outState.total,
                     stderr_bytes: errState.total,
-                    inline_truncated: outState.total > INLINE_LIMIT || errState.total > INLINE_LIMIT ? "yes" : "no",
+                    inline_limit: limit,
+                    inline_truncated: outState.total > limit || errState.total > limit ? "yes" : "no",
                     ...(stdinAbs !== null ? { stdin: stdinAbs } : {}),
                     ...Object.fromEntries(outFiles.map(({ label, abs }) => [`${label}_file`, abs])),
                 });
@@ -874,8 +897,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                             streamErrors.push(`${file.label}_file: ${reason}, capture may be incomplete`);
                         }
                         resolveOnce(renderReport(fields, {
-                            stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
-                            stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
+                            stdout: preview(outState),
+                            stderr: preview(errState),
                             streamErrors,
                         }, verbose));
                     });

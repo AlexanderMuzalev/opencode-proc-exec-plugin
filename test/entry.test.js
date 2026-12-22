@@ -65,7 +65,7 @@ test("the registered tool actually runs a process", async () => {
     const base = tmp();
     let tool;
     const ctx = {
-        options: { npmPrefix: path.join(base, "npm-prefix") },
+        options: { npmPrefix: path.join(base, "npm-prefix"), inlineLimit: 5 },
         location: { directory: base },
         session: { get: async () => ({ location: { directory: base } }) },
         permission: { assert: async () => {} },
@@ -84,9 +84,14 @@ test("the registered tool actually runs a process", async () => {
         id: "call_test",
         signal: new AbortController().signal,
     };
-    const result = await tool.execute({ argv: [process.execPath, "-e", "process.stdout.write('entry-ok')"] }, context);
+    const argv = [process.execPath, "-e", "process.stdout.write('entry-ok')"];
+    const result = await tool.execute({ argv }, context);
     assert.equal(result.metadata.exit, 0);
-    assert.match(result.content, /entry-ok/);
+    assert.equal(result.metadata.inline_limit, 5);
+    assert.equal(result.output.stdout, "entry");
+    const override = await tool.execute({ argv, inline_limit: 8 }, context);
+    assert.match(override.content, /entry-ok/);
+    assert.equal(override.output.inline_truncated, "no");
 });
 
 test("the npm bin map is rebuilt on every call (fresh global install)", async () => {
