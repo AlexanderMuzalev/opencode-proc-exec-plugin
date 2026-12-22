@@ -46,13 +46,15 @@ const DESCRIPTION = [
     "executables are found on PATH; a name that resolves to nothing fails with",
     "a clear error.",
     "",
-    "The reply is one report: key=value fields (exit=, duration_ms=, …), then",
-    "--- stdout --- and --- stderr --- sections ((empty) marks a stream with",
-    "no bytes). The inline copy is cut at 32 KiB per stream; stdout_file/",
-    "stderr_file receive the full bytes. Launches assert the 'shell'",
-    "permission (and 'external_directory' for paths outside the session",
-    "directory); the permission resource is the command line rendered from",
-    "your argv.",
+    "The text reply shows the exit status or error, relevant diagnostics, and",
+    "nonempty --- stdout --- and --- stderr --- sections. Set verbose: true",
+    "for the full key=value report, including command, resolution, timing,",
+    "byte counts, and empty stream sections. Both modes return structured",
+    "`output` and metadata. The inline copy is cut at 32 KiB per stream.",
+    "stdout_file and stderr_file receive the full bytes.",
+    "Launches assert the 'shell' permission and 'external_directory' for",
+    "paths outside the session directory. The shell permission resource is",
+    "the command line rendered from your argv.",
 ].join("\n");
 
 const INPUT = {
@@ -111,6 +113,12 @@ const INPUT = {
                 "Kill the process tree after this many milliseconds. Default 120000. Session stop " +
                 "also kills it; on Windows descendants are killed best-effort via taskkill.",
         },
+        verbose: {
+            type: "boolean",
+            description:
+                "Return the full text report, including command details, timing, byte counts, " +
+                "and empty streams. Defaults to false.",
+        },
     },
     required: ["argv"],
     additionalProperties: false,
@@ -160,28 +168,31 @@ export function escapeField(v) {
     return String(v).replace(/\r/g, "\\r").replace(/\n/g, "\\n");
 }
 
-// The single report renderer: every response path (validation errors,
-// resolution errors, spawn failures, success) renders through this, so the
-// documented contract is one shape. Data stays separate from rendering, and
-// the same fields are also returned as structured Tool.Result.metadata.
-export function renderReport(fields, streams) {
-    const entries = Object.entries(fields);
-    const lines = entries.map(([k, v]) => `${k}=${escapeField(v)}`);
-    const metadata = Object.fromEntries(entries);
+const COMPACT_REPORT_FIELDS = new Set([
+    "exit", "error", "hint", "path", "code", "message",
+    "stdout_file", "stderr_file", "stream_errors",
+]);
+
+// Verbosity changes the text report. Both formats use the same structured data.
+export function renderReport(fields, streams, verbose = false) {
+    const metadata = { ...fields };
     if (streams.streamErrors.length > 0) {
-        const joined = streams.streamErrors.join("; ");
-        lines.push(`stream_errors=${escapeField(joined)}`);
-        metadata.stream_errors = joined;
+        metadata.stream_errors = streams.streamErrors.join("; ");
     }
-    lines.push("--- stdout ---", streams.stdout === "" ? "(empty)" : streams.stdout);
-    lines.push("--- stderr ---", streams.stderr === "" ? "(empty)" : streams.stderr);
+    const lines = [];
+    for (const [key, value] of Object.entries(metadata)) {
+        if (verbose || COMPACT_REPORT_FIELDS.has(key) ||
+            (key === "cwd" && fields.error === "invalid-cwd") ||
+            (key === "killed" && value !== "none") ||
+            (key === "inline_truncated" && value === "yes")) {
+            lines.push(`${key}=${escapeField(value)}`);
+        }
+    }
+    for (const [name, stream] of [["stdout", streams.stdout], ["stderr", streams.stderr]]) {
+        if (verbose || stream !== "") lines.push(`--- ${name} ---`, stream || "(empty)");
+    }
     const output = { ...metadata, stdout: streams.stdout, stderr: streams.stderr };
     return { content: lines.join("\n"), metadata, output };
-}
-
-// Pre-spawn failures never ran a process; both streams are empty.
-export function reply(fields) {
-    return renderReport(fields, { stdout: "", stderr: "", streamErrors: [] });
 }
 
 // Trim an incomplete trailing UTF-8 multi-byte sequence when a buffer was cut
@@ -407,6 +418,8 @@ export function createTool(ctx, getShimMap, options = {}) {
         output: OUTPUT,
         options: { codemode: true },
         execute: async (input, context) => {
+            const verbose = input?.verbose === true;
+            const reply = (fields) => renderReport(fields, { stdout: "", stderr: "", streamErrors: [] }, verbose);
             const argv = Array.isArray(input?.argv) ? input.argv : null;
             if (argv === null || argv.length === 0 || argv.some((a) => typeof a !== "string")) {
                 return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
@@ -734,8 +747,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                     child.stdin.end();
                 }
 
-                // One report shape for every response path, reused by the
-                // normal 'close' handler and the post-exit safety net below.
+                // The normal 'close' handler and the post-exit safety net
+                // use the same fields.
                 const closeFields = (code, signal) => ({
                     command: commandLine,
                     ...(res.via ? { resolved: res.via } : {}),
@@ -787,7 +800,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                             stdout: decodeInline(Buffer.concat(outState.chunks), outState.total > INLINE_LIMIT),
                             stderr: decodeInline(Buffer.concat(errState.chunks), errState.total > INLINE_LIMIT),
                             streamErrors,
-                        }));
+                        }, verbose));
                     });
                 };
 

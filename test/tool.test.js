@@ -74,7 +74,7 @@ test("escapeField neutralises CR/LF so values cannot forge report lines", () => 
         stdout: "",
         stderr: "",
         streamErrors: [],
-    });
+    }, true);
     const lines = r.content.split("\n");
     assert.equal(lines[0], "command=a\\nb");
     assert.equal(lines[1], "hint=x\\r\\ny");
@@ -100,6 +100,7 @@ test("the output contract declares every field the tool can report", async () =>
     assert.equal(tool.output, OUTPUT);
     assert.equal(OUTPUT.additionalProperties, false);
     assert.match(tool.description, /structured\n`output`/);
+    assert.equal(tool.input.properties.verbose.type, "boolean");
 
     const success = await tool.execute({ argv: nodeScript("process.stdout.write('ok')") }, context);
     assert.deepEqual(success.output, { ...success.metadata, stdout: "ok", stderr: "" });
@@ -109,6 +110,10 @@ test("the output contract declares every field the tool can report", async () =>
 
     const failure = await tool.execute({ argv: [] }, context);
     assert.deepEqual(failure.output, { ...failure.metadata, stdout: "", stderr: "" });
+    assert.equal(failure.content, "error=invalid-argv\nhint=argv must be a non-empty array of strings");
+    const verboseFailure = await tool.execute({ argv: [], verbose: true }, context);
+    assert.deepEqual(verboseFailure.output, failure.output);
+    assert.equal(verboseFailure.content, `${failure.content}\n--- stdout ---\n(empty)\n--- stderr ---\n(empty)`);
     for (const key of Object.keys(failure.output)) {
         assert.ok(key in OUTPUT.properties, `undeclared output field: ${key}`);
     }
@@ -249,21 +254,44 @@ test("flushAndResolve settles immediately when streams are already destroyed", a
 // End-to-end tool execution
 // ---------------------------------------------------------------------------
 
-test("runs a process and reports exit code, stdout and stderr", async () => {
+test("default report shows the exit code and nonempty streams", async () => {
     const { tool, context } = harness();
     const r = await tool.execute({ argv: nodeScript("process.stdout.write('hello\\n')") }, context);
     assert.equal(r.metadata.exit, 0);
     assert.equal(r.metadata.killed, "none");
-    assert.match(r.content, /exit=0/);
-    assert.match(r.content, /--- stdout ---\nhello/);
-    assert.match(r.content, /--- stderr ---\n\(empty\)/);
+    assert.equal(r.content, "exit=0\n--- stdout ---\nhello\n");
+    assert.equal((await tool.execute({ argv: nodeScript("0"), verbose: false }, context)).content, "exit=0");
+});
+
+test("verbose restores the full text report without changing the structured result", async () => {
+    const { tool, context } = harness();
+    const argv = nodeScript("process.stdout.write('hello\\n')");
+    const compact = await tool.execute({ argv }, context);
+    const verbose = await tool.execute({ argv, verbose: true }, context);
+    assert.equal(verbose.content, [
+        `command=${escapeField(verbose.metadata.command)}`,
+        `resolved=${verbose.metadata.resolved}`,
+        `cwd=${escapeField(verbose.metadata.cwd)}`,
+        "exit=0",
+        "killed=none",
+        `duration_ms=${verbose.metadata.duration_ms}`,
+        "stdout_bytes=6",
+        "stderr_bytes=0",
+        "inline_truncated=no",
+        "--- stdout ---",
+        "hello\n",
+        "--- stderr ---",
+        "(empty)",
+    ].join("\n"));
+    assert.deepEqual(verbose.metadata, { ...compact.metadata, duration_ms: verbose.metadata.duration_ms });
+    assert.deepEqual(verbose.output, { ...compact.output, duration_ms: verbose.metadata.duration_ms });
 });
 
 test("reports a non-zero exit and captures stderr", async () => {
     const { tool, context } = harness();
     const r = await tool.execute({ argv: nodeScript("process.stderr.write('oops'); process.exit(3)") }, context);
     assert.equal(r.metadata.exit, 3);
-    assert.match(r.content, /--- stderr ---\noops/);
+    assert.equal(r.content, "exit=3\n--- stderr ---\noops");
 });
 
 test("arguments pass through verbatim (no shell interpretation)", async () => {
@@ -294,8 +322,7 @@ test("newlines, tabs, semicolons and spaces survive an argv round trip", async (
         argv: [...nodeScript("process.stdout.write(JSON.stringify(process.argv.slice(1)))"), ...tricky],
     }, context);
     assert.equal(r.metadata.exit, 0);
-    const stdout = r.content.split("--- stdout ---\n")[1].split("\n--- stderr ---")[0];
-    assert.deepEqual(JSON.parse(stdout), tricky);
+    assert.deepEqual(JSON.parse(r.output.stdout), tricky);
 });
 
 test("inline output truncates while stdout_file/stderr_file stay byte-exact", async () => {
@@ -313,6 +340,12 @@ test("inline output truncates while stdout_file/stderr_file stay byte-exact", as
     assert.equal(r.metadata.inline_truncated, "yes");
     assert.equal(r.metadata.stdout_bytes, n);
     assert.equal(r.metadata.stderr_bytes, 2048);
+    assert.equal(r.content.split("\n--- stdout ---\n")[0], [
+        "exit=0",
+        "inline_truncated=yes",
+        `stdout_file=${escapeField(r.metadata.stdout_file)}`,
+        `stderr_file=${escapeField(r.metadata.stderr_file)}`,
+    ].join("\n"));
     // Regression: both files must be fully flushed before the tool returns.
     assert.equal(fs.statSync(outPath).size, n);
     assert.equal(fs.statSync(errPath).size, 2048);
@@ -859,6 +892,7 @@ test("an output file error after a pause/resume cycle still releases the child",
     assert.equal(r.metadata.exit, 0);
     assert.equal(child.killSignal, null, "the child was never killed");
     assert.match(r.metadata.stream_errors ?? "", /ENOSPC/);
+    assert.match(r.content, /\nstream_errors=stdout_file: ENOSPC\n/);
 });
 
 // ---------------------------------------------------------------------------
@@ -956,6 +990,7 @@ test("the process tree is killed only on timeout and session stop", async () => 
         timeout_ms: 200,
     }, timeout.context);
     assert.equal(r2.metadata.killed, "timeout");
+    assert.match(r2.content, /\nkilled=timeout(?:\n|$)/);
     assert.equal(treeKills.length, 1);
 
     const ac = new AbortController();
@@ -965,6 +1000,7 @@ test("the process tree is killed only on timeout and session stop", async () => 
     setTimeout(() => ac.abort(), 100);
     const r3 = await promise;
     assert.equal(r3.metadata.killed, "session-stop");
+    assert.match(r3.content, /\nkilled=session-stop(?:\n|$)/);
     assert.equal(treeKills.length, 2);
 });
 

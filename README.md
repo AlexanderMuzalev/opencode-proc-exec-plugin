@@ -11,18 +11,23 @@ is a JSON string field, delivered intact to `child_process.spawn` with
 
 ## Tool
 
-`proc_exec` — launches a process and returns `key=value` report lines plus
-`--- stdout ---` / `--- stderr ---` sections. Every response path uses this one
-shape, and the tool description names it, so a caller knows the format before
-the first invocation. The same fields are returned as structured
-`Tool.Result.metadata`, so a caller can read `exit` and friends without
-parsing text. Field values are escaped so an argument containing a newline
-cannot forge extra report lines.
+`proc_exec` launches a process and returns a text report. By default, the report
+shows the exit status or error, nonempty `--- stdout ---` and `--- stderr ---`
+sections, and any relevant failure hints, stop or timeout reason, truncation
+notice, or output file details. A successful command with no output returns
+`exit=0`.
+
+Set `verbose: true` for the full `key=value` report with command details,
+timing, byte counts, and both stream sections. Callers that parse the previous
+text format can use this flag. Both modes return the same structured
+`Tool.Result.metadata` and `Tool.Result.output` fields, so callers can also read
+`exit` and other fields directly.
 
 ### Report fields
 
-A field appears only when it is relevant to that call. On success there is no
-`error` field; on a pre-spawn failure both stream sections are empty.
+These fields describe the structured result and the full text report. Fields
+appear when relevant. The structured streams are empty strings on a pre-spawn
+failure.
 
 | Field | When | Meaning |
 | --- | --- | --- |
@@ -47,9 +52,9 @@ A field appears only when it is relevant to that call. On success there is no
 | `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 | `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to 32 KiB, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
 
-After the fields, `--- stdout ---` and `--- stderr ---` hold the first 32 KiB of
-each stream decoded as UTF-8; an empty stream is shown as `(empty)`. CR/LF in
-field **values** are escaped as `\r`/`\n`, so a value cannot forge extra lines.
+In both modes the inline streams are capped at 32 KiB each and decoded as
+UTF-8. The full report shows `(empty)` for an empty stream. CR/LF in text field
+values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 
 ### Input
 
@@ -62,6 +67,7 @@ field **values** are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | `stdin_file` | Raw bytes become the process's stdin — for payloads too large or binary for `stdin`/argv. |
 | `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The inline copy is truncated at 32 KiB per stream and decoded as UTF-8. |
 | `timeout_ms` | Kill the process after this long (default 120000). Stopping the session also kills it. |
+| `verbose` | Boolean, defaults to `false`. Set to `true` for the full text report. |
 
 All file paths must resolve to **distinct** files: `createWriteStream`
 truncates on open, so reusing a path for stdin and an output (or for both
