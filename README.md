@@ -515,3 +515,9 @@ npm test
 The suite covers executable resolution, permissions, output decoding,
 file capture and cancellation. Run it on both Windows and a POSIX host
 to exercise each platform's process-tree cleanup end to end.
+
+## Authorship & License
+
+All code in this repository was AI-generated.
+
+Released under the [BSD Zero Clause License (`0BSD`)](LICENSE).
