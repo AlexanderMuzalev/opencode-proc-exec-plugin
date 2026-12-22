@@ -69,6 +69,9 @@ values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | `timeout_ms` | Kill the process after this long (default 120000). Stopping the session also kills it. |
 | `verbose` | Boolean, defaults to `false`. Set to `true` for the full text report. |
 
+Capture files are opened after a successful launch. If opening a capture then
+fails, the report includes the stream error and the command's own exit status.
+
 All file paths must resolve to **distinct** files: `createWriteStream`
 truncates on open, so reusing a path for stdin and an output (or for both
 outputs) would silently destroy data and is rejected with `duplicate-path`.

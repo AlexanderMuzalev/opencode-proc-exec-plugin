@@ -619,24 +619,6 @@ export function createTool(ctx, getShimMap, options = {}) {
             });
             if (context.signal?.aborted) return stopped();
 
-            const outFiles = [];
-            for (const o of outPaths) {
-                try {
-                    fs.mkdirSync(path.dirname(o.abs), { recursive: true });
-                    outFiles.push({ label: o.label, abs: o.abs, stream: fs.createWriteStream(o.abs) });
-                } catch (e) {
-                    for (const x of outFiles) x.stream.destroy();
-                    return reply({ error: `invalid-${o.label}-file`, path: o.abs, code: e.code ?? "unknown" });
-                }
-            }
-            const streamErrors = [];
-            for (const o of outFiles) {
-                o.stream.on("error", (e) => {
-                    streamErrors.push(`${o.label}_file: ${e.message}`);
-                    o.stream.destroy();
-                });
-            }
-
             const timeoutMs = normalizeTimeoutMs(input?.timeout_ms);
             const spawnArgs = [...res.args, ...argv.slice(1)];
 
@@ -655,7 +637,6 @@ export function createTool(ctx, getShimMap, options = {}) {
                     detached: process.platform !== "win32",
                 });
             } catch (e) {
-                for (const o of outFiles) o.stream.destroy();
                 return reply({ error: "spawn-failed", command: argv[0], code: e.code ?? "unknown", message: e.message });
             }
 
@@ -666,8 +647,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                 let aborted = false;
                 let settled = false;
                 const started = Date.now();
-                const stdoutWriter = outFiles.find((o) => o.label === "stdout") ?? null;
-                const stderrWriter = outFiles.find((o) => o.label === "stderr") ?? null;
+                const outFiles = [];
+                const streamErrors = [];
                 const reportProgress = typeof context.progress === "function" ? context.progress : null;
                 let progressTimer = null;
                 let lastProgressAt = 0;
@@ -740,8 +721,32 @@ export function createTool(ctx, getShimMap, options = {}) {
                         scheduleProgress();
                     });
                 };
-                attach(child.stdout, outState, stdoutWriter);
-                attach(child.stderr, errState, stderrWriter);
+                // 'spawn' precedes stdout and stderr data. Opening captures here
+                // keeps a failed launch from creating or truncating files.
+                child.once("spawn", () => {
+                    for (const [label, childStream, state] of [
+                        ["stdout", child.stdout, outState],
+                        ["stderr", child.stderr, errState],
+                    ]) {
+                        const target = outPaths.find((file) => file.label === label);
+                        let writer = null;
+                        if (target) {
+                            try {
+                                fs.mkdirSync(path.dirname(target.abs), { recursive: true });
+                                const stream = fs.createWriteStream(target.abs);
+                                stream.on("error", (e) => {
+                                    streamErrors.push(`${label}_file: ${e.message}`);
+                                    stream.destroy();
+                                });
+                                writer = { ...target, stream };
+                                outFiles.push(writer);
+                            } catch (e) {
+                                streamErrors.push(`${label}_file: ${e.message}`);
+                            }
+                        }
+                        attach(childStream, state, writer);
+                    }
+                });
 
                 child.stdin.on("error", () => { /* EPIPE when the child exits before consuming stdin: not fatal */ });
                 let stdinReader = null;
@@ -773,8 +778,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                     stderr_bytes: errState.total,
                     inline_truncated: outState.total > INLINE_LIMIT || errState.total > INLINE_LIMIT ? "yes" : "no",
                     ...(stdinAbs !== null ? { stdin: stdinAbs } : {}),
-                    ...(stdoutWriter ? { stdout_file: stdoutWriter.abs } : {}),
-                    ...(stderrWriter ? { stderr_file: stderrWriter.abs } : {}),
+                    ...Object.fromEntries(outFiles.map(({ label, abs }) => [`${label}_file`, abs])),
                 });
 
                 let treeKillStarted = false;

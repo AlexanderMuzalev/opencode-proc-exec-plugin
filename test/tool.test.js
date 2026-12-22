@@ -548,10 +548,19 @@ test("session stop (abort signal) kills the process", async () => {
     assert.equal(r.metadata.killed, "session-stop");
 });
 
-test("a missing executable produces a spawn-failed reply", async () => {
-    const { tool, context } = harness();
-    const r = await tool.execute({ argv: [path.join(tmp(), "no-such-exe.exe")] }, context);
+test("a missing executable reports spawn failure and leaves capture paths alone", async () => {
+    const { tool, context, base } = harness();
+    const stdout = path.join(base, "stdout.txt");
+    const stderr = path.join(base, "missing-dir", "stderr.txt");
+    fs.writeFileSync(stdout, "previous capture");
+    const r = await tool.execute({
+        argv: [path.join(base, "no-such-exe.exe")],
+        stdout_file: stdout,
+        stderr_file: stderr,
+    }, context);
     assert.equal(r.metadata.error, "spawn-failed");
+    assert.equal(fs.readFileSync(stdout, "utf8"), "previous capture");
+    assert.equal(fs.existsSync(path.dirname(stderr)), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -775,6 +784,7 @@ function fakeChild({ exitAfterMs = 10, code = 0, signal = null } = {}) {
         clearTimeout(child.exitTimer);
         setImmediate(() => child.emit("exit", null, sig));
     };
+    queueMicrotask(() => child.emit("spawn"));
     if (exitAfterMs !== null) {
         child.exitTimer = setTimeout(() => child.emit("exit", code, signal), exitAfterMs);
     }
@@ -881,6 +891,7 @@ test("an output file error after a pause/resume cycle still releases the child",
                     child.emit("exit", 0, null);
                     child.emit("close", 0, null);
                 });
+                queueMicrotask(() => child.emit("spawn"));
                 return child;
             },
         },
