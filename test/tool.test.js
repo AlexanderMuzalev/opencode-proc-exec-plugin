@@ -22,7 +22,7 @@ import {
     resolveFileInput,
     resolveRealPath,
     resolveSpawnExe,
-    sessionDir,
+    sessionLocation,
 } from "../tool.js";
 
 const roots = [];
@@ -167,19 +167,19 @@ test("resolveSpawnExe anchors a relative executable at cwd, not the server cwd",
     assert.equal(path.isAbsolute(resolveSpawnExe(cwd, "./bin/tool")), true);
 });
 
-test("sessionDir falls back to the plugin location when the session lookup fails", async () => {
+test("a failed session lookup falls back to the plugin directory without project metadata", async () => {
     const base = tmp();
     const ctx = {
-        location: { directory: base },
+        location: { directory: base, project: { id: "project", directory: base } },
         session: { get: async () => { throw new Error("lookup failed"); } },
     };
-    assert.equal(await sessionDir(ctx, { sessionID: "ses_missing" }), base);
+    assert.deepEqual(await sessionLocation(ctx, { sessionID: "ses_missing" }), { directory: base });
 
     const other = tmp();
-    assert.equal(await sessionDir({
+    assert.deepEqual(await sessionLocation({
         location: { directory: base },
-        session: { get: async () => ({ location: { directory: other } }) },
-    }, { sessionID: "ses_ok" }), other);
+        session: { get: async () => ({ projectID: "other-project", location: { directory: other } }) },
+    }, { sessionID: "ses_ok" }), { directory: other, projectID: "other-project" });
 });
 
 test("resolveRealPath resolves a symlink and tolerates a missing leaf", () => {
@@ -470,6 +470,57 @@ test("paths outside the session directory assert external_directory", async () =
     assert.equal(asserts[0].action, "external_directory");
     assert.deepEqual(asserts[0].resources, ["*"]);
     assert.equal(asserts.at(-1).action, "shell");
+});
+
+test("the current checkout is internal and another checkout of the same project stays external", async () => {
+    const checkout = tmp();
+    const sessionDir = path.join(checkout, "nested");
+    const otherCheckout = tmp();
+    fs.mkdirSync(sessionDir);
+    fs.writeFileSync(path.join(checkout, "input.txt"), "inside checkout");
+    const { tool, ctx, context, asserts } = harness({ base: sessionDir });
+    ctx.location.project = { id: "project", directory: checkout, canonical: otherCheckout };
+    ctx.session.get = async () => ({ projectID: "project", location: { directory: sessionDir } });
+
+    const result = await tool.execute({
+        argv: ["node", "-e", "process.stdin.pipe(process.stdout)"],
+        cwd: "..",
+        stdin_file: "../input.txt",
+        stdout_file: "../out.txt",
+        stderr_file: path.join(otherCheckout, "err.txt"),
+    }, context);
+
+    assert.equal(result.output.exit, 0);
+    assert.equal(result.output.stdout, "inside checkout");
+    assert.deepEqual(asserts.map(({ action }) => action), ["external_directory", "shell"]);
+    assert.deepEqual(asserts[0].metadata.paths, [resolveRealPath(path.join(otherCheckout, "err.txt"))]);
+});
+
+test("checkout permission requires matching local location and a non-root checkout", async () => {
+    const checkout = tmp();
+    const sessionDir = path.join(checkout, "session");
+    const pluginDir = path.join(checkout, "other");
+    fs.mkdirSync(sessionDir);
+    fs.mkdirSync(pluginDir);
+    const { tool, ctx, context, asserts } = harness({ base: sessionDir });
+    const project = { id: "project", directory: checkout };
+    const session = { projectID: "project", location: { directory: sessionDir } };
+    const local = { directory: sessionDir, project };
+    const cases = [
+        [{ ...local, directory: pluginDir }, session],
+        [local, { ...session, projectID: "other-project" }],
+        [local, { ...session, location: { ...session.location, workspaceID: "workspace" } }],
+        [{ ...local, project: { ...project, directory: path.parse(checkout).root } }, session],
+    ];
+    for (const [location, info] of cases) {
+        ctx.location = location;
+        ctx.session.get = async () => info;
+        asserts.length = 0;
+        const result = await tool.execute({ argv: ["node", "-e", "0"], cwd: ".." }, context);
+        assert.equal(result.output.exit, 0);
+        assert.deepEqual(asserts[0].metadata.paths, [resolveRealPath(checkout)]);
+        assert.equal(asserts[0].action, "external_directory");
+    }
 });
 
 test("a cwd symlink to outside the session asserts external_directory", async () => {

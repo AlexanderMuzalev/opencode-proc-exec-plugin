@@ -96,11 +96,11 @@ approvals still apply. A few details matter:
   or `?` no pattern is saved, since those are wildcards in permission rules
   and would broaden the approval. Bare-command launches with a per-call `PATH`
   override also skip saved approval patterns.
-- Paths outside the session directory (`cwd`, `stdin_file`, `*_file`, and a
-  **path-shaped `argv[0]`**) trigger an `external_directory` check first, like
-  the built-in shell tool. For a bare command, this also checks the executable
-  when `env` overrides `PATH`. The `allow *` base policy means this only
-  prompts when you configured a rule.
+- `proc_exec` checks `cwd`, `stdin_file`, `*_file`, and a **path-shaped
+  `argv[0]`** for `external_directory` before checking `shell` permission. For
+  a bare command, it also checks the executable when `env` overrides `PATH`.
+  Paths within the session directory or its verified local checkout are internal.
+  The `allow *` base policy means this only prompts when you configured a rule.
 - With `shell: false`, there are no compound commands or subcommands for a
   shell scanner to extract.
 
@@ -204,5 +204,7 @@ real end-to-end check.
   flushing, `stream_errors` reports the incomplete capture.
 - A bin target that is neither an `.exe` nor a Node-launchable script fails
   loudly at resolution instead of half-working.
-- `external_directory` uses the session directory as its boundary; it does not
-  enumerate project worktree roots the way the built-in shell scanner does.
+- `external_directory` uses OpenCode's current checkout when the session and
+  plugin instance refer to the same verified local location. If checkout
+  metadata is unavailable or the locations differ, it uses the session
+  directory alone. Other checkouts, including sibling worktrees, remain external.

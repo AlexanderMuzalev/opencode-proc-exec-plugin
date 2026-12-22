@@ -53,7 +53,8 @@ const DESCRIPTION = [
     "`output` and metadata. The inline copy is cut at 32 KiB per stream.",
     "stdout_file and stderr_file receive the full bytes.",
     "Launches assert the 'shell' permission and 'external_directory' for",
-    "paths outside the session directory. The shell permission resource is",
+    "paths outside the session directory and its verified project checkout.",
+    "The shell permission resource is",
     "the command line rendered from your argv.",
 ].join("\n");
 
@@ -236,15 +237,16 @@ export function renderCommandLine(argv) {
         .join(" ");
 }
 
-export async function sessionDir(ctx, context) {
+export async function sessionLocation(ctx, context) {
     try {
-        const s = await ctx.session.get({ sessionID: context.sessionID });
-        const d = s?.location?.directory;
-        if (typeof d === "string" && d !== "") return d;
+        const session = await ctx.session.get({ sessionID: context.sessionID });
+        const location = session?.location;
+        if (typeof location?.directory === "string" && location.directory !== "") {
+            return { ...location, projectID: session.projectID };
+        }
     } catch { /* fall through */ }
-    // ctx.location is the plugin instance's location, not necessarily the
-    // session's; it is only a last resort when the session lookup fails.
-    return ctx.location?.directory ?? process.cwd();
+    // Keep the launch directory fallback without inferring a session project.
+    return { directory: ctx.location?.directory ?? process.cwd() };
 }
 
 export function resolveFileInput(baseDir, p) {
@@ -298,6 +300,23 @@ export function resolveRealPath(p) {
 function isUnder(base, p) {
     const rel = path.relative(base, p);
     return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+function localCheckoutRoot(session, pluginLocation, realSessionDir) {
+    const project = pluginLocation?.project;
+    // Project IDs can be shared by different checkouts. Use the plugin's
+    // checkout metadata only when it describes this exact local location.
+    if (!realSessionDir || !session.projectID || project?.id !== session.projectID ||
+        session.workspaceID !== undefined || pluginLocation.workspaceID !== undefined ||
+        !path.isAbsolute(pluginLocation.directory ?? "") || !path.isAbsolute(project.directory ?? "")) {
+        return null;
+    }
+    const pluginDir = resolveRealPath(pluginLocation.directory);
+    if (!pluginDir || path.relative(pluginDir, realSessionDir) !== "") return null;
+    const checkout = resolveRealPath(project.directory);
+    return checkout && checkout !== path.parse(checkout).root && isUnder(checkout, realSessionDir)
+        ? checkout
+        : null;
 }
 
 export function normalizeTimeoutMs(value) {
@@ -435,7 +454,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                 return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
             }
 
-            const baseDir = await sessionDir(ctx, context);
+            const location = await sessionLocation(ctx, context);
+            const baseDir = location.directory;
             if (context.signal?.aborted) return stopped();
             const cwdInput = typeof input?.cwd === "string" && input.cwd !== "" ? input.cwd : null;
             let cwd = cwdInput ? resolveFileInput(baseDir, cwdInput) : baseDir;
@@ -580,6 +600,7 @@ export function createTool(ctx, getShimMap, options = {}) {
             // directories first, then the shell action. The base `allow *`
             // policy means this only prompts when the user configured a rule.
             const realBaseDir = resolveRealPath(baseDir);
+            const boundary = localCheckoutRoot(location, ctx.location, realBaseDir) ?? realBaseDir;
             // Check explicit targets and targets selected with a caller-supplied PATH.
             const exeReal = explicitExe || lookupWithOverride ? resolveRealPath(spawnExe) : undefined;
             const uncheckedExe = exeReal === null ? spawnExe : null;
@@ -587,7 +608,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                 cwd,
                 ...(exeReal ? [exeReal] : []),
                 ...allPaths.map((i) => i.abs),
-            ].filter((p) => !realBaseDir || !isUnder(realBaseDir, p));
+            ].filter((p) => !boundary || !isUnder(boundary, p));
             if (external.length > 0 || uncheckedExe !== null) {
                 await ctx.permission.assert({
                     sessionID: context.sessionID,
