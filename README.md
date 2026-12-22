@@ -147,6 +147,8 @@ fails, the report includes the stream error and the command's own exit status.
 All file paths must resolve to **distinct** files: `createWriteStream`
 truncates on open, so reusing a path for stdin and an output (or for both
 outputs) would silently destroy data and is rejected with `duplicate-path`.
+On Windows and macOS this check also rejects paths differing only in case,
+even on case-sensitive volumes.
 Output writes respect backpressure, so large payloads stream to disk instead
 of buffering in memory.
 

@@ -17,6 +17,7 @@ import { resolveCommand } from "./resolver.js";
 export const INLINE_LIMIT = 32 * 1024; // default bytes kept inline per stream
 export const MAX_INLINE_LIMIT = 1024 * 1024;
 const inlineLimitSchema = { type: "integer", minimum: 0, maximum: MAX_INLINE_LIMIT };
+const foldPathCase = process.platform === "win32" || process.platform === "darwin";
 
 function validInlineLimit(value) {
     return Number.isInteger(value) && value >= 0 && value <= MAX_INLINE_LIMIT;
@@ -650,7 +651,9 @@ export function createTool(ctx, getShimMap, options = {}) {
                 const keys = [];
                 const real = resolveRealPath(item.abs);
                 const normalized = real ?? path.resolve(item.abs);
-                keys.push(`path:${process.platform === "win32" ? normalized.toLowerCase() : normalized}`);
+                // Missing outputs have no inode yet. Reject case-only aliases
+                // conservatively on platforms with case-insensitive defaults.
+                keys.push(`path:${foldPathCase ? normalized.toLowerCase() : normalized}`);
                 try {
                     const stat = fs.statSync(item.abs);
                     // inode identity catches hard links, which realpath alone

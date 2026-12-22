@@ -30,7 +30,7 @@ import {
 
 const roots = [];
 const tmp = () => {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), "proc-exec-tool-"));
+    const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "proc-exec-tool-")));
     roots.push(d);
     return d;
 };
@@ -771,6 +771,18 @@ test("duplicate stdin/output paths are rejected before truncation", async () => 
     }, context);
     assert.equal(r2.metadata.error, "duplicate-path");
     assert.equal(fs.readFileSync(shared, "utf8"), "keep me");
+});
+
+test("new capture paths differing only by case are rejected on macOS and Windows", {
+    skip: !["darwin", "win32"].includes(process.platform),
+}, async () => {
+    const { tool, context, asserts, base } = harness();
+    const result = await tool.execute({
+        argv: nodeScript("0"), stdout_file: "Out.txt", stderr_file: "out.txt",
+    }, context);
+    assert.equal(result.output.error, "duplicate-path");
+    assert.equal(asserts.length, 0);
+    assert.deepEqual(fs.readdirSync(base), []);
 });
 
 test("hard-linked stdin and output paths are rejected before truncation", async () => {
