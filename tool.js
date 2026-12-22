@@ -29,40 +29,33 @@ export const EXIT_GRACE_MS = 2_000; // cap the wait for stdio EOF once the direc
 export const PROGRESS_INTERVAL_MS = 250; // throttle live progress updates to the host UI
 
 const DESCRIPTION = [
-    "Launches a single process with an argument array (no shell parsing).",
+    "Run a single executable with an argument array (no shell parsing).",
     "",
-    "Launches a process with an argument array. No shell parses the arguments.",
+    "Prefer proc_exec for Playwright CLI, npm tools, and arguments containing",
+    "JavaScript, CSS selectors, JSON, regular expressions, quotes, dollar signs,",
+    "newlines, or non-ASCII text. Use the shell tool for pipelines, built-ins,",
+    "globbing, or variable expansion.",
     "",
-    "Prefer this over the shell tool whenever an argument is more than a plain",
-    "word. The shell forces you to quote, and quoting is where arguments get",
-    "corrupted: an unquoted `;` or newline splits the command, an embedded `\"`",
-    "or `$` silently rewrites it, and the failure surfaces later as a",
-    "misleading \"element not found\"-style error that reads like a wrong",
-    "selector. Here there is no shell between you and the executable: every",
-    "argv element arrives verbatim — quotes, backslashes, $, backticks, `;`,",
-    "newlines, tabs, JSON, CSS selectors, JavaScript, Cyrillic or other",
-    "non-ASCII text.",
+    "Put the executable first, then one string per argument. Use JSON escaping",
+    "only. Skip shell wrappers and extra quotes. Use bare npm names such as",
+    "playwright-cli. Relative executable paths resolve against cwd. Relative",
+    "stdin_file, stdout_file, and stderr_file paths use the session directory.",
     "",
-    "There are no pipes, redirection, globs or variable expansion: when you",
-    "need shell logic, write it to a script file and launch the script.",
-    "stdin_file sends a file's raw bytes to the process's stdin — for payloads",
-    "too large or too quote-dense for argv.",
+    "Examples",
+    JSON.stringify({ argv: ["playwright-cli", "eval", "() => document.title"] }),
+    JSON.stringify({ argv: ["node", "-e", "console.log('Привет, мир!')"] }),
     "",
-    "argv[0] is a command name or a path. Bare npm commands (playwright-cli,",
-    "opencode, …) are resolved to their package entry automatically; real",
-    "executables are found on PATH; a name that resolves to nothing fails with",
-    "a clear error.",
+    "Use stdin for multiline text or stdin_file for large or binary input.",
+    "Each output preview defaults to 32 KiB. Increase inline_limit for longer",
+    "previews or use stdout_file and stderr_file to capture the original bytes.",
+    "For legacy output, set fallback_encoding to try UTF-8 first or encoding",
+    "to force a known encoding.",
     "",
-    "The text reply shows the exit status or error, relevant diagnostics, and",
-    "nonempty --- stdout --- and --- stderr --- sections. Set verbose: true",
-    "for the full key=value report, including command, resolution, timing,",
-    "byte counts, and empty stream sections. Both modes return structured",
-    "`output` and metadata. inline_limit controls the bytes shown per stream.",
-    "stdout_file and stderr_file receive the full bytes.",
-    "Launches assert the 'shell' permission and 'external_directory' for",
-    "paths outside the session directory and its verified project checkout.",
-    "The shell permission resource is",
-    "the command line rendered from your argv.",
+    "Check error for launch failures. After launch, check killed and exit.",
+    "A nonzero exit means the program ran and reported failure. Check",
+    "inline_truncated and stream_errors before relying on complete output.",
+    "Set verbose=true for diagnostics. Both modes return structured",
+    "`output` and metadata. OpenCode shell and external_directory permissions apply.",
 ].join("\n");
 
 const INPUT = {
@@ -73,71 +66,78 @@ const INPUT = {
             items: { type: "string" },
             minItems: 1,
             description:
-                "Command name or executable path, followed by arguments — one element per " +
-                "argument. Bare npm shim names resolve to their package entry; PATH is " +
-                "searched for real executables. Elements pass through verbatim: no quoting, " +
-                "expansion or globbing is applied.",
+                "Executable name or path followed by individual arguments. Pass literal values without " +
+                "shell quoting. Bare npm names resolve to package entry points.",
         },
         cwd: {
             type: "string",
             description:
-                "Working directory for the process. Relative paths resolve against the session " +
-                "directory. Defaults to the session's directory.",
+                "Working directory and starting point for local npm lookup. Defaults to the session " +
+                "directory, which also anchors relative cwd values.",
         },
         env: {
             type: "object",
             additionalProperties: { type: "string" },
             description:
-                "Environment variable overrides merged onto the inherited environment. " +
-                "Keys must be non-empty strings without '=' or NUL.",
+                "String overrides merged into the inherited environment. PATH controls executable and Node " +
+                "lookup. Keys must be nonempty and exclude '=' and NUL.",
         },
         stdin: {
             type: "string",
             description:
-                "Inline UTF-8 text delivered to the process's stdin. Mutually exclusive with stdin_file.",
+                "UTF-8 text for programs that read stdin. Useful for multiline input. Choose either stdin " +
+                "or stdin_file.",
         },
         stdin_file: {
             type: "string",
             description:
-                "Path whose raw bytes become the process's stdin — for payloads too large or too " +
-                "quote-dense for argv. Relative paths resolve against the session directory.",
+                "Read raw bytes from this file for large or binary input. Relative to the session " +
+                "directory. Mutually exclusive with stdin.",
         },
         stdout_file: {
             type: "string",
             description:
-                "Path receiving stdout as raw bytes, unencoded by any console codepage. The inline " +
-                "copy stays truncated. Relative paths resolve against the session directory.",
+                "Capture raw stdout regardless of inline_limit. Existing files are truncated after launch. " +
+                "Relative to the session directory. Use a distinct file for each stream.",
         },
         stderr_file: {
             type: "string",
             description:
-                "Path receiving stderr as raw bytes, same contract as stdout_file. Relative paths " +
-                "resolve against the session directory.",
+                "Capture raw stderr regardless of inline_limit. Existing files are truncated after launch. " +
+                "Relative to the session directory. Use a distinct file for each stream.",
         },
         timeout_ms: {
             type: "number",
             minimum: 1,
             description:
-                "Kill the process tree after this many milliseconds. Default 120000. Session stop " +
-                "also kills it; on Windows descendants are killed best-effort via taskkill.",
+                `Milliseconds before process tree termination. Defaults to ${DEFAULT_TIMEOUT_MS}, capped ` +
+                `at ${MAX_TIMEOUT_MS}. Session stop also triggers termination. Windows descendant cleanup ` +
+                "is best effort.",
         },
         encoding: {
             type: "string",
-            description: "Preview encoding for both streams. Default auto tries UTF-8 first. An explicit decoder label disables fallback.",
+            description:
+                "Preview decoder for both streams. Default auto tries UTF-8 first. An explicit label such " +
+                "as windows-1251 or utf-8 overrides fallback_encoding.",
         },
         fallback_encoding: {
             type: "string",
-            description: "Override the plugin fallback for invalid UTF-8 previews, e.g. windows-1251 or ibm866.",
+            description:
+                "In auto mode, use this decoder only for streams with invalid UTF-8 previews. Overrides " +
+                "the plugin fallback. Examples include windows-1251 and ibm866.",
         },
         inline_limit: {
             ...inlineLimitSchema,
-            description: "Maximum bytes shown separately for stdout and stderr. Defaults to the plugin setting (32 KiB initially). Use 0 to omit both previews.",
+            description:
+                `Preview bytes per stream from 0 to ${MAX_INLINE_LIMIT}. Defaults to the plugin setting ` +
+                `(initially ${INLINE_LIMIT}). Zero hides both previews while retaining byte counts and ` +
+                "file capture.",
         },
         verbose: {
             type: "boolean",
             description:
-                "Return the full text report, including command details, timing, byte counts, " +
-                "and empty streams. Defaults to false.",
+                "Set true to diagnose command resolution, timing, and byte counts in the text report. " +
+                "Defaults to false. Structured results are identical in both modes.",
         },
     },
     required: ["argv"],
