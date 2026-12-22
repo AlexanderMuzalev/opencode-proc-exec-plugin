@@ -1092,6 +1092,38 @@ test("a timeout settles through the exit grace even without 'close'", async () =
     assert.equal(ref.current.stdout.destroyed, true);
 });
 
+test("a normal exit disarms the timeout so the exit grace is not reported as a timeout", async () => {
+    const ref = { spec: { exitAfterMs: 10, code: 0 }, current: null };
+    const { tool, context } = graceHarness(ref);
+    const r = await tool.execute({ argv: nodeScript("0"), timeout_ms: 30 }, context);
+    assert.equal(r.metadata.error, undefined);
+    assert.equal(r.metadata.exit, 0);
+    assert.equal(r.metadata.killed, "none");
+    assert.equal(ref.current.killSignal, null, "an exited child was not killed by the timeout");
+    assert.match(r.output.stream_errors, /stdout: pipe did not reach EOF/);
+});
+
+test("a session stop during the exit grace preserves the completed exit", async () => {
+    const controller = new AbortController();
+    const { tool, context } = harness({
+        toolOptions: {
+            exitGraceMs: 50,
+            spawn: () => {
+                const child = fakeChild({ code: 0 });
+                // Abort after the tool's exit listener has run, before close.
+                child.once("exit", () => queueMicrotask(() => controller.abort()));
+                return child;
+            },
+            killTree: () => assert.fail("the exited process should not be killed"),
+        },
+    });
+    const { output } = await tool.execute({ argv: nodeScript("0") }, { ...context, signal: controller.signal });
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(output.exit, 0);
+    assert.equal(output.killed, "none");
+    assert.match(output.stream_errors, /stdout: pipe did not reach EOF/);
+});
+
 test("a normal 'close' clears the exit grace so streams are left intact", async () => {
     const ref = { spec: { exitAfterMs: 10, code: 0 }, current: null };
     const { tool, context } = graceHarness(ref);

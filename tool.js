@@ -944,6 +944,11 @@ export function createTool(ctx, getShimMap, options = {}) {
                 let exitCode = null;
                 let exitSignal = null;
                 child.once("exit", (code, signal) => {
+                    // After the child exits, only the pipe drain is pending.
+                    // A timeout or session stop during that drain must not
+                    // change how the child exit is reported.
+                    clearTimeout(timer);
+                    context.signal?.removeEventListener("abort", onAbort);
                     exitCode = code;
                     exitSignal = signal;
                     exitGrace = setTimeout(() => {
