@@ -28,7 +28,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.6"
+    "@opencode/plugin": "2.6.7"
   },
   "license": "0BSD"
 }
