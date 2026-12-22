@@ -188,7 +188,9 @@ real end-to-end check.
 - On timeout/stop the tool kills the **whole process tree**: POSIX process
   groups (`detached: true` + `kill(-pid, SIGKILL)`) and, on Windows,
   `taskkill /T /F /PID` (best-effort — it is an external binary and walks the
-  parent-PID chain). Processes that escape the group/job (`setsid()`, a job
+  parent-PID chain). Windows gives `taskkill` up to one second before killing
+  the direct child as a fallback. Use `killed` to identify cancellation because
+  Windows can report a numeric exit code. Processes that escape the group/job (`setsid()`, a job
   breakaway, or a reparented orphan) are not killed. **Normal completion does
   not kill descendants**, so a process the child deliberately left running is
   preserved. Any descendant still holding the stdio pipes open — including

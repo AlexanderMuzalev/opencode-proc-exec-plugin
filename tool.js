@@ -406,9 +406,7 @@ export function flushAndResolve(outFiles, done, graceMs = FLUSH_GRACE_MS) {
 // reaches every descendant. Node has no Job Object API on Windows and rejects
 // negative pids there, so descendants are swept with `taskkill /T` instead.
 // That is best-effort: it is an external binary and walks the parent-PID
-// chain, so escaped or reparented processes survive. The direct child is
-// always killed with child.kill("SIGKILL") so the report keeps exit=SIGKILL
-// (taskkill /F would report OS exit code 1 instead).
+// chain, so escaped or reparented processes survive.
 // `options` is a test seam for the platform and the two OS entry points.
 export function killTree(child, options = {}) {
     const platform = options.platform ?? process.platform;
@@ -432,18 +430,32 @@ export function killTree(child, options = {}) {
         directKill();
         return;
     }
-    // /T needs the root alive while it enumerates, so start taskkill before
-    // the direct kill. Any failure here is ignored: the direct kill below is
-    // guaranteed and the exit grace still bounds lingering stdio.
+    // /T needs a live root while it enumerates. Never pass an exited
+    // child's potentially reused PID to taskkill.
+    if (child.exitCode != null || child.signalCode != null) return;
     try {
         const killer = spawnKill("taskkill", ["/T", "/F", "/PID", String(pid)], {
             stdio: "ignore",
             windowsHide: true,
             shell: false,
         });
-        killer.on("error", () => { /* taskkill unavailable: best-effort */ });
-    } catch { /* best-effort only */ }
-    directKill();
+        let finished = false;
+        const fallback = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(deadline);
+            if (child.exitCode == null && child.signalCode == null) directKill();
+        };
+        const deadline = setTimeout(() => {
+            fallback();
+            try { killer.kill(); } catch { /* already gone */ }
+        }, 1000);
+        deadline.unref?.();
+        killer.once("error", fallback);
+        killer.once("exit", fallback);
+    } catch {
+        directKill();
+    }
 }
 
 // `options` is an internal test seam: it lets the suite inject a child-process
