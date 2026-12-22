@@ -1,15 +1,117 @@
 # opencode-proc-exec-plugin
 
-OpenCode tool for launching processes with an **argument array** instead of a
-command string. The built-in shell tool forces every argument through PowerShell
-(5.1) and npm shims, which re-quote as they go: `\"`, `$`, backticks and
-non-ASCII text (Cyrillic UI labels, CSS selectors with `$=`) get corrupted
-silently, and the failure surfaces steps later as a misleading "element not
-found"-style error. `proc_exec` removes the shell boundary: each `argv` element
-is a JSON string field, delivered intact to `child_process.spawn` with
-`shell: false`. Malformed input fails at parse time, loudly.
+OpenCode plugin for running a program with an argument array. Each argument
+is a JSON string, so JavaScript expressions, CSS selectors, quotes, dollar
+signs, and multilingual text can pass directly to the program.
 
-## Tool
+On Windows, shell quoting and npm command wrappers can change a selector
+before Playwright sees it. A quoting mistake can then look like a missing
+element. `proc_exec` launches the program with `shell: false`.
+
+## Why this plugin?
+
+- **Literal arguments.** Escape strings once for JSON. The shell never expands them.
+- **Windows npm support.** Use the bare command name to launch an installed
+  package entry point directly, bypassing its PowerShell and batch wrappers.
+- **Readable output.** Preview up to 32 KiB per stream by default. Configure
+  a legacy code page for programs that write non-UTF-8 text.
+- **Raw file capture.** Save the original bytes separately from the previews.
+- **OpenCode permissions.** Check the requested and resolved commands, working
+  directory, and external file locations before launch.
+
+Use `proc_exec` for a single program. Use the shell for pipelines, command
+chaining, and variable expansion. Interactive programs need a terminal.
+
+## Examples
+
+Each JSON object is the input to one `proc_exec` call.
+
+### Playwright CLI
+
+With `playwright-cli` installed and a browser session open, evaluate a
+selector ending in `email`. The entire expression is one argument.
+
+```json
+{
+  "argv": [
+    "playwright-cli",
+    "eval",
+    "() => document.querySelector('input[name$=\"email\"]')?.value"
+  ]
+}
+```
+
+Fill a field using its reference from the latest snapshot. Replace `e12`
+with the reference for your page.
+
+```json
+{
+  "argv": ["playwright-cli", "fill", "e12", "Заказ \"Москва\" — $150"]
+}
+```
+
+### Multiline input and file capture
+
+This call sends two lines to Node and saves the output in the session
+directory. The limit controls how much text OpenCode sees.
+
+```json
+{
+  "argv": ["node", "-e", "process.stdin.pipe(process.stdout)"],
+  "stdin": "first line\nsecond line\n",
+  "stdout_file": "output.txt",
+  "inline_limit": 8
+}
+```
+
+## Install
+
+Choose one of the [OpenCode plugin installation methods](https://opencode.ai/docs/plugins/).
+
+- **GitHub.** Run `opencode plugin add github:<owner>/<repo>` with the actual
+  repository owner and name.
+- **Local discovery.** Place the checkout in `.opencode/plugins/proc-exec/`
+  for one project or `~/.config/opencode/plugins/proc-exec/` for all projects.
+- **Local directory via config.** Add the path to the plugin directory in
+  `opencode.jsonc`. Relative paths start at the directory containing the config.
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./plugins/opencode-plugin-proc-exec",
+      "options": {
+        "inlineLimit": 65536,
+        "fallbackEncoding": "windows-1251"
+      }
+    }
+  ]
+}
+```
+
+This example sets a 64 KiB preview per stream and a Cyrillic fallback.
+All options are optional. Use a plain directory string for the defaults.
+Set `npmPrefix` to a custom global npm prefix if needed.
+
+Check `opencode plugin list`, then ask OpenCode to call `proc_exec` with
+`{"argv":["node","--version"]}`. With Node on PATH, expect the version on
+stdout and `exit=0`.
+
+## Instructing OpenCode to use this plugin
+
+Add this guidance to a project's `AGENTS.md` or an agent's system prompt.
+
+```markdown
+## Process execution
+
+- Prefer proc_exec for individual programs, especially playwright-cli.
+- Pass each argument as a separate argv element. Use bare npm command names.
+- Use stdin_file for binary input and stdout_file or stderr_file for complete captures.
+- Check exit, killed, and stream_errors before relying on the result.
+- Use the shell for pipelines or command chaining.
+```
+
+## Tool reference
 
 `proc_exec` launches a process and returns a text report. By default, the report
 shows the exit status or error, nonempty `--- stdout ---` and `--- stderr ---`
@@ -44,6 +146,39 @@ from progress updates and results. Byte counters and file captures still
 cover the full streams. If either stream produces more bytes than the limit,
 `inline_truncated` is `yes`, including when the limit is zero.
 
+### Output encoding
+
+By default, `proc_exec` decodes previews as UTF-8 and replaces malformed
+sequences with `�`. Set `options.fallbackEncoding` to try strict UTF-8 first
+and use a second decoder when the preview contains invalid UTF-8. The plugin
+makes this choice separately for stdout and stderr on every progress update
+and in the final result.
+
+For a console utility that writes CP866, override the configured fallback
+for one call.
+
+```json
+{
+  "argv": ["legacy-tool.exe"],
+  "fallback_encoding": "ibm866"
+}
+```
+
+When you know the encoding, set `"encoding": "windows-1251"` to use it
+directly on both streams. This handles legacy bytes that also form valid
+UTF-8. Set `"encoding": "utf-8"` to bypass a configured fallback.
+
+Use a label supported by the host runtime's `TextDecoder`. Aliases such as
+`cp1251` and `cp866` appear as `windows-1251` and `ibm866` in the report.
+An unsupported plugin setting prevents registration. Invalid call settings
+return `invalid-encoding` before launch.
+
+The decoder sees only the retained bytes. It defers incomplete trailing
+characters at progress and truncation boundaries. A later update can switch
+to the fallback if more bytes reveal invalid UTF-8. The compact report flags
+non-UTF-8 decoders and fallback use. File captures preserve original bytes,
+and inline stdin always uses UTF-8.
+
 ### Report fields
 
 These fields describe the structured result and the full text report. Fields
@@ -52,7 +187,7 @@ failure.
 
 | Field | When | Meaning |
 | --- | --- | --- |
-| `command` | Every call | The command line as written, rendered unambiguously — safe elements bare, others JSON-quoted, joined with spaces; newline-free. This is the permission resource. On resolution and spawn failures it is just `argv[0]`. |
+| `command` | When available | The command line as written, rendered unambiguously — safe elements bare, others JSON-quoted, joined with spaces; newline-free. This is one of the permission resources. On resolution and spawn failures it is just `argv[0]`. |
 | `resolved` | When `argv[0]` resolved via npm or PATH | How it was resolved, e.g. `PATH`, `explicit path`, or `npm bin 'name' (pkg 1.2.3) -> /path/to/exe`. |
 | `cwd` | Success, and `invalid-cwd` failures | The resolved working directory (symlinks followed). For a failed `cwd` it is the path that was tried. |
 | `exit` | Success | Exit code as a number, or a signal name such as `SIGKILL` when the process was killed; `unknown` if neither is available. |
@@ -65,17 +200,20 @@ failure.
 | `stdin` | When `stdin_file` was supplied | Absolute path of the file whose raw bytes became the process's stdin. |
 | `stdout_file` | When `stdout_file` was supplied | Absolute path of the byte-exact stdout capture. |
 | `stderr_file` | When `stderr_file` was supplied | Absolute path of the byte-exact stderr capture. |
-| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-inline-limit`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, `session-stopped`, or `spawn-failed`. |
+| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-inline-limit`, `invalid-encoding`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, `session-stopped`, or `spawn-failed`. |
 | `hint` | Most failures | An actionable explanation of the failure. |
 | `path` | File validation failures | The offending input or output path, resolved where possible. |
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |
 | `message` | Spawn failure | The error message from `spawn`. |
 | `stream_errors` | When stream I/O fails or capture may be incomplete | Semicolon-joined notices. A successful process exit can still have capture errors, so check this field alongside `exit`. |
-| `stdout` | Every call (in structured `output`) | Inline UTF-8 stdout (up to `inline_limit` bytes, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
-| `stderr` | Every call (in structured `output`) | Inline UTF-8 stderr (up to `inline_limit` bytes, trimmed cleanly at UTF-8 character boundaries); empty string on pre-spawn failures. |
+| `stdout_encoding` | After launch | Canonical decoder label for stdout. |
+| `stdout_fallback` | After launch | True when stdout used the fallback decoder. |
+| `stderr_encoding` | After launch | Canonical decoder label for stderr. |
+| `stderr_fallback` | After launch | True when stderr used the fallback decoder. |
+| `stdout` | Every call (in structured `output`) | Decoded stdout (up to `inline_limit` bytes, measured before decoding); empty string on pre-spawn failures. |
+| `stderr` | Every call (in structured `output`) | Decoded stderr (up to `inline_limit` bytes, measured before decoding); empty string on pre-spawn failures. |
 
-In both modes the inline streams are decoded as
-UTF-8. The full report shows `(empty)` for an empty stream. CR/LF in text field
+The full report shows `(empty)` for an empty stream. CR/LF in text field
 values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 
 ### Input
@@ -89,6 +227,8 @@ values are escaped as `\r`/`\n`, so a value cannot forge extra lines.
 | `stdin_file` | Raw bytes become the process's stdin — for payloads too large or binary for `stdin`/argv. |
 | `stdout_file` / `stderr_file` | Raw bytes, unencoded by any console codepage (byte-exact). The limit applies only to inline previews. |
 | `timeout_ms` | Kill the process after this long (default 120000). Stopping the session also kills it. |
+| `encoding` | Preview decoder for both streams. Default `auto` prefers UTF-8. An explicit label bypasses fallback. |
+| `fallback_encoding` | Per-call fallback label overriding `options.fallbackEncoding`. Disabled by default. |
 | `inline_limit` | Optional byte limit per stream, overriding the plugin default. See [Inline output](#inline-output). |
 | `verbose` | Boolean, defaults to `false`. Set to `true` for the full text report. |
 
@@ -169,24 +309,7 @@ A name that resolves to nothing fails with an explicit error naming what was
 checked (PATH and the npm prefix). The bin map is rebuilt on every call, so a
 fresh global npm install is picked up immediately — no config save or restart
 needed. On POSIX there is no default npm prefix; global npm bins are real
-executables on PATH and resolve through step 2.
-
-## Install
-
-Same as any local plugin directory: add it to `plugins` in `opencode.json(c)`
-(or drop it into a discovered plugins folder). Config changes reload live;
-verify with `opencode plugin list`.
-
-```jsonc
-{
-  "plugins": [
-    { "package": "D:/path/to/plugins/proc-exec", "options": { "inlineLimit": 65536 } }
-  ]
-}
-```
-
-This example sets a 64 KiB default per stream. Both `inlineLimit` and
-`npmPrefix` are optional. A plain string entry uses the defaults.
+executables on PATH and resolve through step 3.
 
 ## Test
 
@@ -227,11 +350,11 @@ real end-to-end check.
 - Output files pointing at directories are rejected before the process is
   launched; `stdin_file`, `stdout_file` and `stderr_file` must all name distinct
   files.
-- Inline output is truncated (32 KiB per stream by default) and UTF-8-decoded best-effort.
+- Inline output is truncated (32 KiB per stream by default) and decoded as described under [Output encoding](#output-encoding).
   The `*_file` outputs preserve captured bytes. If a writer stalls while
   flushing, `stream_errors` reports the incomplete capture.
-- A bin target that is neither an `.exe` nor a Node-launchable script fails
-  loudly at resolution instead of half-working.
+- On Windows, npm entries other than executables and recognized shell shims
+  are passed to Node. Incompatible scripts may fail at runtime.
 - `external_directory` uses OpenCode's current checkout when the session and
   plugin instance refer to the same verified local location. If checkout
   metadata is unavailable or the locations differ, it uses the session
