@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,10 +31,20 @@ jobs:
         run: bun test --timeout 15000
       - name: Test with Node.js
         run: npm test
-      - name: Verify package contents
-        if: runner.os == 'Linux'
+  package:
+    name: Test installed package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Pack and verify package contents
         run: |
-          npm pack --dry-run --json | node --input-type=module -e '
+          npm pack --pack-destination "$RUNNER_TEMP" --json | node --input-type=module -e '
             import assert from "node:assert/strict";
             import { readFileSync } from "node:fs";
             const [pkg] = JSON.parse(readFileSync(0, "utf8"));
@@ -42,3 +52,12 @@ jobs:
             const expected = ["package.json", ...manifest.files];
             assert.deepEqual(pkg.files.map(file => file.path).sort(), expected.sort());
           '
+      - name: Install the tarball and run proc_exec with the real SDK
+        run: |
+          consumer=$(mktemp -d)
+          cp .github/check-package.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y
+          npm install --ignore-scripts --no-fund --no-audit "$RUNNER_TEMP"/opencode-proc-exec-plugin-*.tgz
+          node check-package.mjs
+          npm audit --omit=dev --audit-level=critical
