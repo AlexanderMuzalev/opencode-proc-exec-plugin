@@ -302,6 +302,21 @@ function isUnder(base, p) {
     return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
 }
 
+// Linked worktrees have a .git file and standalone repositories a .git
+// directory. Missing output parents are allowed, unreadable markers are not.
+function crossesCheckout(root, directory) {
+    for (let dir = directory; path.relative(root, dir) !== ""; dir = path.dirname(dir)) {
+        if (dir === path.dirname(dir)) return true;
+        try {
+            fs.lstatSync(path.join(dir, ".git"));
+            return true;
+        } catch (e) {
+            if (e.code !== "ENOENT") return true;
+        }
+    }
+    return false;
+}
+
 function localCheckoutRoot(session, pluginLocation, realSessionDir) {
     const project = pluginLocation?.project;
     // Project IDs can be shared by different checkouts. Use the plugin's
@@ -315,6 +330,7 @@ function localCheckoutRoot(session, pluginLocation, realSessionDir) {
     if (!pluginDir || path.relative(pluginDir, realSessionDir) !== "") return null;
     const checkout = resolveRealPath(project.directory);
     return checkout && checkout !== path.parse(checkout).root && isUnder(checkout, realSessionDir)
+        && !crossesCheckout(checkout, realSessionDir)
         ? checkout
         : null;
 }
@@ -608,7 +624,8 @@ export function createTool(ctx, getShimMap, options = {}) {
                 cwd,
                 ...(exeReal ? [exeReal] : []),
                 ...allPaths.map((i) => i.abs),
-            ].filter((p) => !boundary || !isUnder(boundary, p));
+            ].filter((p) => !boundary || !isUnder(boundary, p) ||
+                crossesCheckout(boundary, p === cwd ? cwd : path.dirname(p)));
             if (external.length > 0 || uncheckedExe !== null) {
                 const paths = [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])];
                 const directories = paths.map((p) => path.join(p === cwd ? cwd : path.dirname(p), "*"));

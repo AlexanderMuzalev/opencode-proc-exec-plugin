@@ -209,4 +209,6 @@ real end-to-end check.
 - `external_directory` uses OpenCode's current checkout when the session and
   plugin instance refer to the same verified local location. If checkout
   metadata is unavailable or the locations differ, it uses the session
-  directory alone. Other checkouts, including sibling worktrees, remain external.
+  directory alone. Sibling worktrees and nested directories with their own
+  `.git` file or directory remain external. An intervening `.git` marker between
+  the reported checkout and the session also disables checkout expansion.
