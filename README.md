@@ -100,6 +100,8 @@ approvals still apply. A few details matter:
   `argv[0]`** for `external_directory` before checking `shell` permission. For
   a bare command, it also checks the executable when `env` overrides `PATH`.
   Paths within the session directory or its verified local checkout are internal.
+  Each external working directory or file parent is checked as a separate
+  directory resource ending in `/*`. Metadata retains the individual paths.
   The `allow *` base policy means this only prompts when you configured a rule.
 - With `shell: false`, there are no compound commands or subcommands for a
   shell scanner to extract.

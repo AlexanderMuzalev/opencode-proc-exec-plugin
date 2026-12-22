@@ -610,16 +610,16 @@ export function createTool(ctx, getShimMap, options = {}) {
                 ...allPaths.map((i) => i.abs),
             ].filter((p) => !boundary || !isUnder(boundary, p));
             if (external.length > 0 || uncheckedExe !== null) {
+                const paths = [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])];
+                const directories = paths.map((p) => path.join(p === cwd ? cwd : path.dirname(p), "*"));
                 await ctx.permission.assert({
                     sessionID: context.sessionID,
                     agent: context.agent,
                     source,
                     action: "external_directory",
-                    resources: ["*"],
+                    resources: [...new Set(directories)],
                     save: [],
-                    metadata: {
-                        paths: [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])],
-                    },
+                    metadata: { paths },
                 });
                 if (context.signal?.aborted) return stopped();
             }
