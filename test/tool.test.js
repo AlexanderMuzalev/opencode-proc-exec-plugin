@@ -1431,6 +1431,30 @@ test("session stop kills descendants, not just the direct child", async (t) => {
     assert.equal(r.metadata.killed, "session-stop");
 });
 
+test("external_directory can deny ancestor npm scripts and native bins before launch", async () => {
+    const root = tmp();
+    const base = path.join(root, "project");
+    const pkg = path.join(root, "node_modules", "parent-cli");
+    fs.mkdirSync(base);
+    fs.mkdirSync(pkg, { recursive: true });
+    const bin = { "parent-cli": "cli.js", native: "native.exe" };
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "parent-cli", bin }));
+    for (const [name, file] of Object.entries(bin)) {
+        const entry = path.join(pkg, file);
+        fs.writeFileSync(entry, "");
+        const { tool, context, asserts } = harness({
+            base,
+            permission(request) {
+                if (request.action === "external_directory") throw new Error("outside checkout");
+            },
+        });
+        await assert.rejects(tool.execute({ argv: [name] }, context), /outside checkout/);
+        assert.deepEqual(asserts.map((a) => a.action), ["external_directory"]);
+        assert.deepEqual(asserts[0].metadata.paths, [resolveRealPath(entry)]);
+        assert.deepEqual(asserts[0].resources, [path.join(resolveRealPath(pkg), "*")]);
+    }
+});
+
 test("resolves and runs a project-local node_modules bin by bare name", async () => {
     const base = tmp();
     const pkgDir = path.join(base, "node_modules", "local-echo");

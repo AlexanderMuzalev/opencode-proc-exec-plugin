@@ -419,7 +419,8 @@ approvals still apply. A few details matter:
   omitted from that check. Wildcards (`*` or `?`) in any resource disable saving.
 - `proc_exec` checks `cwd`, `stdin_file`, `*_file`, and a **path-shaped
   `argv[0]`** for `external_directory` before checking `shell` permission. For
-  a bare command, it also checks the executable when `env` overrides `PATH`.
+  a bare command, it checks the resolved npm entry point (including linked
+  and ancestor packages) and the executable when `env` overrides `PATH`.
   Paths within the session directory or its verified local checkout are internal.
   Each external working directory or file parent is checked as a separate
   directory resource ending in `/*`. Metadata retains the individual paths.

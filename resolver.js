@@ -269,6 +269,7 @@ function formatBinHit(name, hit, scopeLabel, lookup) {
     return {
         exe,
         args,
+        binTarget: hit.exe === "node" ? args[0] : exe,
         via: `${scopeLabel} '${name}' (${hit.pkg} ${hit.version}) -> ${exe}${args.length ? " " + args.join(" ") : ""}`,
     };
 }

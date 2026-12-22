@@ -675,17 +675,25 @@ export function createTool(ctx, getShimMap, options = {}) {
             // policy means this only prompts when the user configured a rule.
             const realBaseDir = resolveRealPath(baseDir);
             const boundary = localCheckoutRoot(location, ctx.location, realBaseDir) ?? realBaseDir;
-            // Check explicit targets and targets selected with a caller-supplied PATH.
-            const exeReal = explicitExe || lookupWithOverride ? resolveRealPath(spawnExe) : undefined;
-            const uncheckedExe = exeReal === null ? spawnExe : null;
-            const external = [
-                cwd,
-                ...(exeReal ? [exeReal] : []),
-                ...allPaths.map((i) => i.abs),
-            ].filter((p) => !boundary || !isUnder(boundary, p) ||
-                crossesCheckout(boundary, p === cwd ? cwd : path.dirname(p)));
-            if (external.length > 0 || uncheckedExe !== null) {
-                const paths = [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])];
+            // npm can resolve through an ancestor directory or a linked package.
+            // Check the package entry itself, even when Node launches it.
+            const targets = new Set();
+            if (explicitExe || lookupWithOverride) targets.add(spawnExe);
+            if (res.binTarget) targets.add(res.binTarget);
+            const paths = [];
+            const checkPath = (p, directory) => {
+                if (!boundary || !isUnder(boundary, p) || crossesCheckout(boundary, directory)) {
+                    paths.push(p);
+                }
+            };
+            checkPath(cwd, cwd);
+            for (const target of targets) {
+                const real = resolveRealPath(target);
+                if (real) checkPath(real, path.dirname(real));
+                else paths.push(target);
+            }
+            for (const { abs } of allPaths) checkPath(abs, path.dirname(abs));
+            if (paths.length > 0) {
                 const directories = paths.map((p) => path.join(p === cwd ? cwd : path.dirname(p), "*"));
                 await ctx.permission.assert({
                     sessionID: context.sessionID,
