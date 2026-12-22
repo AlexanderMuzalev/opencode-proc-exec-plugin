@@ -131,7 +131,7 @@ Add this guidance to a project's `AGENTS.md` or an agent's system prompt.
 | `encoding` | Preview decoder for both streams. Default `auto` prefers UTF-8. An explicit label bypasses fallback. |
 | `fallback_encoding` | Per-call fallback label overriding `options.fallbackEncoding`. Disabled by default. |
 | `inline_limit` | Optional byte limit per stream, overriding the plugin default. See [Inline output](#inline-output). |
-| `verbose` | Boolean, defaults to `false`. Set to `true` for the full text report. |
+| `verbose` | Defaults to `false`. Set to `true` for the full text report. [Code Mode](#code-mode) returns the same structured fields either way. |
 
 Capture files are opened after a successful launch. If opening a capture then
 fails, the report includes the stream error and the command's own exit status.
@@ -199,6 +199,23 @@ characters at progress and truncation boundaries. A later update can switch
 to the fallback if more bytes reveal invalid UTF-8. The compact report flags
 non-UTF-8 decoders and fallback use. File captures preserve original bytes,
 and inline stdin always uses UTF-8.
+
+## Code Mode
+
+OpenCode agents can call `proc_exec` through `execute` and work with the
+structured result in JavaScript. For example, an agent can filter a
+Playwright CLI snapshot for buttons and return only the matching lines
+to the model.
+
+| Call path | Default result | With `verbose: true` |
+| --- | --- | --- |
+| Code Mode via `execute` | Structured `output` object | Same fields |
+| Direct tool call | Compact `content` text | Full diagnostic report |
+
+If the agent's permissions deny `execute` for resource `*`, OpenCode
+disables Code Mode and lists `proc_exec` as a direct tool automatically.
+Both paths enforce the plugin's [shell and external directory permissions](#permissions).
+See [OpenCode's tool documentation](https://opencode.ai/docs/tools/#execute).
 
 ## Understanding results
 
