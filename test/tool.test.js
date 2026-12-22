@@ -39,11 +39,11 @@ after(() => {
     for (const d of roots) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function harness({ base = tmp(), map = null, permission = null, toolOptions = null } = {}) {
+function harness({ base = tmp(), map = null, permission = null, toolOptions = null, options = {} } = {}) {
     const asserts = [];
     const shimMap = map ?? { bins: new Map(), shims: new Map() };
     const ctx = {
-        options: {},
+        options,
         location: { directory: base },
         session: { get: async () => ({ location: { directory: base } }) },
         permission: {
@@ -394,6 +394,70 @@ test("inline_limit applies separately to each stream and trims split UTF-8", asy
         assert.ok(["", "a"].includes(update.stdout));
         assert.ok(update.stderr.length <= 2);
     }
+});
+
+test("output encoding falls back per stream and keeps the original file bytes", async () => {
+    const { tool, context, base } = harness({ options: { fallbackEncoding: "cp1251" } });
+    const updates = [];
+    context.progress = (update) => updates.push(update);
+    const bytes = Buffer.from("cff0e8e2e5f2", "hex");
+    const result = await tool.execute({
+        argv: nodeScript("process.stdout.write(Buffer.from('cff0e8e2e5f2','hex')); process.stderr.write('Ошибка')"),
+        stdout_file: "out.bin",
+    }, context);
+    assert.equal(result.output.stdout, "Привет");
+    assert.equal(result.output.stderr, "Ошибка");
+    assert.equal(result.metadata.stdout_encoding, "windows-1251");
+    assert.equal(result.metadata.stdout_fallback, true);
+    assert.equal(result.metadata.stderr_encoding, "utf-8");
+    assert.equal(result.metadata.stderr_fallback, false);
+    assert.equal(result.metadata.stdout_bytes, bytes.length);
+    assert.deepEqual(fs.readFileSync(path.join(base, "out.bin")), bytes);
+    assert.match(result.content, /stdout_encoding=windows-1251/);
+    assert.doesNotMatch(result.content, /stderr_encoding/);
+    assert.ok(updates.length);
+    for (const update of updates) {
+        if (update.stdout_bytes === bytes.length) assert.equal(update.stdout, "Привет");
+    }
+});
+
+test("output encoding overrides the plugin fallback and respects explicit UTF-8", async () => {
+    const { tool, context } = harness({ options: { fallbackEncoding: "windows-1251" } });
+    const argv = nodeScript("process.stderr.write(Buffer.from('8fe0a8a2a5e2','hex'))");
+    const auto = await tool.execute({ argv, fallback_encoding: "cp866" }, context);
+    assert.equal(auto.output.stderr, "Привет");
+    assert.equal(auto.output.stderr_encoding, "ibm866");
+    assert.equal(auto.output.stderr_fallback, true);
+    const forced = await tool.execute({ argv, encoding: "ibm866" }, context);
+    assert.equal(forced.output.stderr, "Привет");
+    assert.equal(forced.output.stderr_fallback, false);
+    const utf8 = await tool.execute({ argv, encoding: "utf-8" }, context);
+    assert.match(utf8.output.stderr, /\uFFFD/);
+    assert.equal(utf8.output.stderr_fallback, false);
+});
+
+test("output encoding ignores a partial UTF-8 tail in progress and capped previews", async () => {
+    const { tool, context } = harness({ options: { fallbackEncoding: "cp1251" } });
+    const updates = [];
+    context.progress = (update) => updates.push(update);
+    const argv = nodeScript("process.stdout.write('aЖ')");
+    const { output } = await tool.execute({ argv, inline_limit: 2 }, context);
+    assert.equal(output.stdout, "a");
+    assert.equal(output.stdout_fallback, false);
+    assert.equal(updates[0].stdout, "a");
+    assert.equal(updates[0].stdout_fallback, false);
+});
+
+test("invalid output encoding fails before permissions or registration", async () => {
+    const { tool, context, asserts } = harness();
+    for (const value of ["bogus", null, 1251]) {
+        assert.throws(() => harness({ options: { fallbackEncoding: value } }), /fallbackEncoding/);
+        for (const key of ["encoding", "fallback_encoding"]) {
+            const { output } = await tool.execute({ argv: nodeScript("0"), [key]: value }, context);
+            assert.equal(output.error, "invalid-encoding");
+        }
+    }
+    assert.deepEqual(asserts, []);
 });
 
 test("zero inline_limit suppresses previews while retaining files and byte totals", async () => {
