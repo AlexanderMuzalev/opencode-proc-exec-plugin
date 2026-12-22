@@ -35,7 +35,7 @@ failure.
 | `resolved` | When `argv[0]` resolved via npm or PATH | How it was resolved, e.g. `PATH`, `explicit path`, or `npm bin 'name' (pkg 1.2.3) -> /path/to/exe`. |
 | `cwd` | Success, and `invalid-cwd` failures | The resolved working directory (symlinks followed). For a failed `cwd` it is the path that was tried. |
 | `exit` | Success | Exit code as a number, or a signal name such as `SIGKILL` when the process was killed; `unknown` if neither is available. |
-| `killed` | Success | `none` for a normal exit, `timeout` when `timeout_ms` expired, `session-stop` when the session was stopped. Timeout and stop kill the whole process tree — see [Limits](#limits). |
+| `killed` | After launch or on cancellation | `none` for a normal exit, `timeout` when `timeout_ms` expired, `session-stop` when the session was stopped. Timeout and stop kill the whole process tree after launch. See [Limits](#limits). |
 | `duration_ms` | Success | Wall-clock milliseconds from just after spawn until the report is built. |
 | `stdout_bytes` | Success | Total bytes produced on stdout, including anything past the inline cap or written only to `stdout_file`. |
 | `stderr_bytes` | Success | The same, for stderr. |
@@ -43,7 +43,7 @@ failure.
 | `stdin` | When `stdin_file` was supplied | Absolute path of the file whose raw bytes became the process's stdin. |
 | `stdout_file` | When `stdout_file` was supplied | Absolute path of the byte-exact stdout capture. |
 | `stderr_file` | When `stderr_file` was supplied | Absolute path of the byte-exact stderr capture. |
-| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, or `spawn-failed`. |
+| `error` | Failure only | Machine-readable failure code: `invalid-argv`, `empty-command`, `shell-shim`, `not-found`, `invalid-cwd`, `invalid-env`, `invalid-stdin`, `conflicting-stdin`, `invalid-stdin-file`, `invalid-stdout-file`, `invalid-stderr-file`, `duplicate-path`, `session-stopped`, or `spawn-failed`. |
 | `hint` | Most failures | An actionable explanation of the failure. |
 | `path` | File validation failures | The offending input or output path, resolved where possible. |
 | `code` | Spawn and file-access failures | The OS/Node error code (for example `ENOENT`), or `unknown`. |

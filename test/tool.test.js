@@ -405,6 +405,28 @@ test("permission denial happens before any output file is created", async () => 
     assert.equal(asserts.some((a) => a.action === "shell"), true);
 });
 
+test("cancellation before or during permission checks prevents launch and preserves capture files", async () => {
+    for (const abortBeforeCall of [true, false]) {
+        const controller = new AbortController();
+        if (abortBeforeCall) controller.abort();
+        const { tool, context, base } = harness({
+            permission: ({ action }) => {
+                if (action === "shell") controller.abort();
+            },
+            toolOptions: { spawn: () => assert.fail("cancelled call spawned a process") },
+        });
+        context.signal = controller.signal;
+        const capture = path.join(base, "capture.txt");
+        fs.writeFileSync(capture, "previous capture");
+
+        const result = await tool.execute({ argv: nodeScript("0"), stdout_file: capture }, context);
+
+        assert.equal(result.output.error, "session-stopped");
+        assert.equal(result.output.killed, "session-stop");
+        assert.equal(fs.readFileSync(capture, "utf8"), "previous capture");
+    }
+});
+
 test("permission resource uses the user's command line, not the resolved executable", async () => {
     const base = tmp();
     const realExe = process.execPath;

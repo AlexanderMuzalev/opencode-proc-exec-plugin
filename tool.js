@@ -420,12 +420,15 @@ export function createTool(ctx, getShimMap, options = {}) {
         execute: async (input, context) => {
             const verbose = input?.verbose === true;
             const reply = (fields) => renderReport(fields, { stdout: "", stderr: "", streamErrors: [] }, verbose);
+            const stopped = () => reply({ error: "session-stopped", killed: "session-stop" });
+            if (context.signal?.aborted) return stopped();
             const argv = Array.isArray(input?.argv) ? input.argv : null;
             if (argv === null || argv.length === 0 || argv.some((a) => typeof a !== "string")) {
                 return reply({ error: "invalid-argv", hint: "argv must be a non-empty array of strings" });
             }
 
             const baseDir = await sessionDir(ctx, context);
+            if (context.signal?.aborted) return stopped();
             const cwdInput = typeof input?.cwd === "string" && input.cwd !== "" ? input.cwd : null;
             let cwd = cwdInput ? resolveFileInput(baseDir, cwdInput) : baseDir;
             try {
@@ -587,6 +590,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                         paths: [...external, ...(uncheckedExe !== null ? [uncheckedExe] : [])],
                     },
                 });
+                if (context.signal?.aborted) return stopped();
             }
 
             // Build the resource from the user's argv, not from the resolved
@@ -605,6 +609,7 @@ export function createTool(ctx, getShimMap, options = {}) {
                 save: /[*?]/.test(commandLine) ? [] : [commandLine],
                 metadata: { argv: [...argv], resolved: res.via ?? "explicit path", exe: spawnExe },
             });
+            if (context.signal?.aborted) return stopped();
 
             const outFiles = [];
             for (const o of outPaths) {
