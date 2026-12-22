@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - name: Test with Bun
+        run: bun test --timeout 15000
+      - name: Test with Node.js
+        run: npm test
+      - name: Verify package contents
+        if: runner.os == 'Linux'
+        run: |
+          npm pack --dry-run --json | node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const [pkg] = JSON.parse(readFileSync(0, "utf8"));
+            const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+            const expected = ["package.json", ...manifest.files];
+            assert.deepEqual(pkg.files.map(file => file.path).sort(), expected.sort());
+          '
