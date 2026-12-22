@@ -7,7 +7,11 @@ import * as mod from "node:module";
 
 // Resolve @opencode/plugin to a local stand-in before importing the entry.
 const stub = new URL("../fixtures/stub-plugin.mjs", import.meta.url).href;
-if (typeof mod.registerHooks === "function") {
+if (process.versions.bun) {
+    const { mock } = await import("bun:test");
+    const sdk = await import(stub);
+    mock.module("@opencode/plugin", () => sdk);
+} else if (typeof mod.registerHooks === "function") {
     mod.registerHooks({
         resolve(specifier, context, next) {
             if (specifier === "@opencode/plugin") return { url: stub, shortCircuit: true };

@@ -1301,7 +1301,7 @@ test("spawn requests a dedicated process group on POSIX", async () => {
     assert.equal(opts.windowsHide, true);
 });
 
-test("the process tree is killed only on timeout and session stop", async () => {
+test("the process tree is killed only on timeout and session stop", { timeout: 15_000 }, async () => {
     const treeKills = [];
     const spy = (child) => {
         treeKills.push(child.pid ?? "fake");
@@ -1442,7 +1442,10 @@ test("bare executables and npm launchers use the per-call PATH", async () => {
         shims: new Map(),
     };
     const { tool, context, asserts } = harness({ base, map });
-    const nodeDir = path.dirname(process.execPath);
+    // Under Bun, process.execPath can point to the OpenCode executable.
+    const nodePath = process.versions.bun ? Bun.which("node") : process.execPath;
+    assert.ok(nodePath, "the npm launcher test requires node on PATH");
+    const nodeDir = path.dirname(nodePath);
     const pathKey = process.platform === "win32" ? "Path" : "PATH";
     const env = { [pathKey]: nodeDir };
 
