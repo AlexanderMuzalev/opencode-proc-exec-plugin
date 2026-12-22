@@ -70,10 +70,22 @@ directory. The limit controls how much text OpenCode sees.
 
 ## Install
 
+### From GitHub
+
+Replace `<owner>` with the GitHub account or organization that owns this repository.
+
+```sh
+opencode plugin add github:<owner>/opencode-plugin-proc-exec
+```
+
+Check `opencode plugin list`, then ask OpenCode to call `proc_exec` with
+`{"argv":["node","--version"]}`. With Node on PATH, expect the version on
+stdout and `exit=0`.
+
+### From a local checkout
+
 Choose one of the [OpenCode plugin installation methods](https://opencode.ai/docs/plugins/).
 
-- **GitHub.** Run `opencode plugin add github:<owner>/<repo>` with the actual
-  repository owner and name.
 - **Local discovery.** Place the checkout in `.opencode/plugins/proc-exec/`
   for one project or `~/.config/opencode/plugins/proc-exec/` for all projects.
 - **Local directory via config.** Add the path to the plugin directory in
@@ -96,10 +108,6 @@ Choose one of the [OpenCode plugin installation methods](https://opencode.ai/doc
 This example sets a 64 KiB preview per stream and a Cyrillic fallback.
 All options are optional. Use a plain directory string for the defaults.
 Set `npmPrefix` to a custom global npm prefix if needed.
-
-Check `opencode plugin list`, then ask OpenCode to call `proc_exec` with
-`{"argv":["node","--version"]}`. With Node on PATH, expect the version on
-stdout and `exit=0`.
 
 ## Instructing OpenCode to use this plugin
 

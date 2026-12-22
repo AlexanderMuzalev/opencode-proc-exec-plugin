@@ -13,6 +13,14 @@
     "README.md",
     "LICENSE"
   ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "process-execution",
+    "argv",
+    "windows",
+    "playwright-cli"
+  ],
   "scripts": {
     "test": "node --test"
   },
